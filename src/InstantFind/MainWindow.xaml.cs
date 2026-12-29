@@ -62,6 +62,7 @@ public partial class MainWindow : Window
             Closed += (_, _) =>
             {
                 _vm.PropertyChanged -= Vm_PropertyChanged;
+                _vm.UnsubscribePowerModeChanged();
                 _vm.Dispose();
                 StartupLog.Append("MainWindow.Closed");
             };

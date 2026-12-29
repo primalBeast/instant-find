@@ -8,6 +8,7 @@ using System.Windows.Input;
 using System.Windows.Threading;
 using InstantFind.Models;
 using InstantFind.Services;
+using Microsoft.Win32;
 
 namespace InstantFind.ViewModels;
 
@@ -35,6 +36,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private bool _syncingMode;
     private bool _isContextMenuOpen;
     private bool _silentRefreshPending;
+    private bool _silentRefreshInFlight;
+    private readonly SilentRefreshGate _silentRefreshGate = new();
+    private CancellationTokenSource? _userSearchCts;
+    private CancellationTokenSource? _silentSearchCts;
+    private bool _powerEventsSubscribed;
+    private bool _disposed;
+    private int _resumeRefreshSerial;
     private bool _uiRefreshPaused;
     private bool _isOpening;
     private string? _statusBeforeOpening;
@@ -93,6 +101,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             _debounce.Stop();
             _ = RunSearchAsync();
         };
+
+        SubscribePowerModeChanged();
 
         OpenCommand = new RelayCommand(_ => OpenSelected(), _ => ActionTarget is not null);
         OpenFolderCommand = new RelayCommand(_ => OpenContainingFolder(), _ => ActionTarget is not null);
@@ -164,19 +174,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (Set(ref _query, value))
             {
                 PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasActiveFilters)));
+                // Invalidate in-flight work immediately — do not wait for the 120 ms debounce.
+                var generation = BumpSearchGeneration();
                 // Show spinner as soon as the query changes / debounce starts
                 if (!string.IsNullOrWhiteSpace(value))
                 {
                     IsSearching = true;
-                    StatusText = "Searching…";
+                    StatusText = SearchStatusFormatter.Searching;
                 }
                 else
                 {
-                    // Invalidate in-flight searches
-                    Interlocked.Increment(ref _searchGeneration);
                     IsSearching = false;
                     Results.Clear();
-                    StatusText = $"Ready — {_db.Count():N0} items indexed";
+                    StatusText = "Ready";
+                    _ = RefreshReadyStatusAsync(generation);
                 }
 
                 _debounce.Stop();
@@ -350,9 +361,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (!value && _silentRefreshPending)
             {
                 // Keep pending until restore if the window is minimized / inactive.
+                // Pending is cleared only when a refresh actually starts.
                 if (_uiRefreshPaused)
                     return;
-                _silentRefreshPending = false;
                 if (!IsIndexing && !string.IsNullOrWhiteSpace(Query))
                     _ = RunSilentRefreshAsync();
             }
@@ -371,7 +382,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _watcher.SetUiRefreshPaused(paused);
         if (!paused && _silentRefreshPending)
         {
-            _silentRefreshPending = false;
+            // Pending is cleared only when a refresh actually starts.
             if (!IsIndexing && !string.IsNullOrWhiteSpace(Query))
                 _ = RunSilentRefreshAsync();
         }
@@ -502,24 +513,24 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private void InitDriveChips()
     {
-        // Never offer Network / cloud-mapped letters for indexing (v1.0.17)
-        var letters = DriveHelpers.FilterIndexableDriveLetters(
-            DriveHelpers.GetDriveLetters(_settings.IndexedRoots));
-        if (letters.Count == 0 && _settings.EnabledDrives is { Count: > 0 })
-            letters = DriveHelpers.FilterIndexableDriveLetters(_settings.EnabledDrives);
-
-        var enabledSet = new HashSet<string>(
-            DriveHelpers.FilterIndexableDriveLetters(_settings.EnabledDrives ?? new List<string>()),
-            StringComparer.OrdinalIgnoreCase);
+        // Letters come from saved IndexedRoots / EnabledDrives. Do not drop a letter
+        // because the volume is temporarily unavailable (sleep/wake, late mount).
+        // Settings load already pruned Network / cloud-mapped letters.
+        var indexedLetters = DriveHelpers.GetDriveLetters(_settings.IndexedRoots);
+        var letters = DriveChipPreferences.ChipLetters(indexedLetters, _settings.EnabledDrives);
+        var savedEnabled = DriveChipPreferences.SavedEnabledOrDefault(_settings.EnabledDrives, letters);
 
         foreach (var letter in letters)
         {
-            var chip = new DriveChip(letter, enabledSet.Contains(letter));
+            var chip = new DriveChip(letter, DriveChipPreferences.IsEnabled(letter, savedEnabled));
             chip.PropertyChanged += DriveChip_PropertyChanged;
             DriveChips.Add(chip);
         }
 
-        SyncEnabledDrivesFromChips();
+        // Keep the user's saved EnabledDrives. Do not rewrite it from whichever
+        // chips happened to be created for currently readable volumes.
+        if (_settings.EnabledDrives is null)
+            _settings.EnabledDrives = savedEnabled;
     }
 
     private void DriveChip_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -555,6 +566,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (IsContextMenuOpen || _uiRefreshPaused)
             {
                 _silentRefreshPending = true;
+                _silentRefreshGate.Defer();
                 return;
             }
             _ = RunSilentRefreshAsync();
@@ -563,10 +575,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private void ScheduleSearch()
     {
+        BumpSearchGeneration();
         if (!string.IsNullOrWhiteSpace(Query))
         {
             IsSearching = true;
-            StatusText = "Searching…";
+            StatusText = SearchStatusFormatter.Searching;
         }
         _debounce.Stop();
         _debounce.Start();
@@ -861,171 +874,427 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     /// </summary>
     private async Task RunSearchAsync()
     {
-        var querySnapshot = Query;
-        var options = BuildSearchOptions();
-        var generation = Interlocked.Increment(ref _searchGeneration);
-
-        if (string.IsNullOrWhiteSpace(querySnapshot))
-        {
-            IsSearching = false;
-            Results.Clear();
-            StatusText = $"Ready — {_db.Count():N0} items indexed";
-            return;
-        }
-
-        IsSearching = true;
-        StatusText = "Searching…";
-
-        IReadOnlyList<FileEntry> hits;
-        bool invalidRegex = false;
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        string route = "fts";
+        var generation = 0;
+        SearchOptions? options = null;
+        var querySnapshot = string.Empty;
+        CancellationToken token = default;
         try
         {
+            querySnapshot = Query;
+            // Own a generation for this user search so a silent refresh started
+            // during debounce cannot apply over it. Query/filter changes already
+            // bumped once; this bump is the search itself taking ownership.
+            generation = Interlocked.Increment(ref _searchGeneration);
+            try { _silentSearchCts?.Cancel(); } catch { /* ignore */ }
+            token = ReplaceUserSearchCts();
+            options = BuildSearchOptions();
+
+            if (string.IsNullOrWhiteSpace(querySnapshot))
+            {
+                IsSearching = false;
+                Results.Clear();
+                StatusText = "Ready";
+                await RefreshReadyStatusAsync(generation).ConfigureAwait(false);
+                return;
+            }
+
+            IsSearching = true;
+            StatusText = SearchStatusFormatter.Searching;
+
+            if (options.EnabledDrivePrefixes.Count == 0)
+            {
+                await _dispatcher.InvokeAsync(() =>
+                    ApplySearchResults(
+                        Array.Empty<FileEntry>(),
+                        generation,
+                        querySnapshot,
+                        options,
+                        invalidRegex: false,
+                        isUserSearch: true,
+                        noDrivesSelected: true));
+                return;
+            }
+
+            IReadOnlyList<FileEntry> hits;
+            bool invalidRegex = false;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string route = "fts";
             hits = await Task.Run(() =>
             {
+                token.ThrowIfCancellationRequested();
                 var r = _search.Search(querySnapshot, options, out var inv);
                 invalidRegex = inv;
                 route = _db.LastSearchRoute;
+                token.ThrowIfCancellationRequested();
                 return r;
-            }).ConfigureAwait(false);
+            }, token).ConfigureAwait(false);
+
+            sw.Stop();
+            var cancelled = token.IsCancellationRequested
+                            || generation != Volatile.Read(ref _searchGeneration);
+            var capped = !cancelled && hits.Count >= _settings.MaxResults;
+            SearchTimingLog.Append(
+                sw.Elapsed.TotalMilliseconds,
+                cancelled ? 0 : hits.Count,
+                capped,
+                cancelled,
+                route,
+                querySnapshot,
+                options.MatchCase,
+                options.WholeWord,
+                options.UseRegex,
+                options.MatchMode.ToString(),
+                options.EnabledDrivePrefixes.Count,
+                options.ExcludePathPrefixes.Count);
+
+            if (cancelled) return;
+
+            await _dispatcher.InvokeAsync(() =>
+                ApplySearchResults(hits, generation, querySnapshot, options, invalidRegex, isUserSearch: true));
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer query / filter / drive change.
         }
         catch (Exception ex)
         {
+            ErrorLog.AppendFailure("RunSearchAsync", ex);
             await _dispatcher.InvokeAsync(() =>
             {
-                if (generation != _searchGeneration) return;
+                if (generation == 0 || generation != _searchGeneration) return;
                 IsSearching = false;
                 StatusText = "Search error: " + ex.Message;
             });
-            return;
         }
-
-        sw.Stop();
-        var cancelled = generation != Volatile.Read(ref _searchGeneration);
-        var capped = !cancelled && hits.Count >= _settings.MaxResults;
-        SearchTimingLog.Append(
-            sw.Elapsed.TotalMilliseconds,
-            cancelled ? 0 : hits.Count,
-            capped,
-            cancelled,
-            route,
-            querySnapshot,
-            options.MatchCase,
-            options.WholeWord,
-            options.UseRegex,
-            options.MatchMode.ToString(),
-            options.EnabledDrivePrefixes.Count,
-            options.ExcludePathPrefixes.Count);
-
-        await _dispatcher.InvokeAsync(() => ApplySearchResults(hits, generation, invalidRegex));
     }
 
     /// <summary>
     /// Watcher-driven refresh: re-query off UI thread, swap Results, update final
     /// status only. Never sets IsSearching or StatusText to "Searching…".
+    /// Read-only: never prunes the index or drops rows because a path failed Exists.
     /// </summary>
     private async Task RunSilentRefreshAsync()
     {
+        if (!_dispatcher.CheckAccess())
+        {
+            _ = _dispatcher.BeginInvoke(() => { _ = RunSilentRefreshAsync(); });
+            return;
+        }
+
+        if (_silentRefreshInFlight)
+        {
+            _silentRefreshPending = true;
+            _silentRefreshGate.MarkNeeded();
+            return;
+        }
+
         var querySnapshot = Query;
         if (string.IsNullOrWhiteSpace(querySnapshot)) return;
 
-        var options = BuildSearchOptions();
-        // Do not bump generation: that would orphan in-flight user searches and leave the spinner on.
-        var generation = Volatile.Read(ref _searchGeneration);
+        _silentRefreshInFlight = true;
+        _silentRefreshPending = false;
+        _silentRefreshGate.TryBegin();
 
-        IReadOnlyList<FileEntry> hits;
-        bool invalidRegex = false;
+        var generation = 0;
+        SearchOptions? options = null;
+        CancellationToken token = default;
         try
         {
+            options = BuildSearchOptions();
+            // Do not bump generation: that would orphan in-flight user searches and leave the spinner on.
+            generation = Volatile.Read(ref _searchGeneration);
+            token = ReplaceSilentSearchCts();
+
+            if (options.EnabledDrivePrefixes.Count == 0)
+            {
+                ApplySearchResults(
+                    Array.Empty<FileEntry>(),
+                    generation,
+                    querySnapshot,
+                    options,
+                    invalidRegex: false,
+                    isUserSearch: false,
+                    noDrivesSelected: true);
+                return;
+            }
+
+            IReadOnlyList<FileEntry> hits;
+            bool invalidRegex = false;
             hits = await Task.Run(() =>
             {
+                token.ThrowIfCancellationRequested();
                 var r = _search.Search(querySnapshot, options, out var inv);
                 invalidRegex = inv;
-                // Drop search hits that no longer exist (watcher may have missed deletes)
-                var missing = _db.PruneMissingPaths(r.Select(x => x.FullPath));
-                if (missing.Count > 0)
-                {
-                    var gone = new HashSet<string>(missing, StringComparer.OrdinalIgnoreCase);
-                    r = r.Where(x => !gone.Contains(x.FullPath)).ToList();
-                }
+                token.ThrowIfCancellationRequested();
                 return r;
-            }).ConfigureAwait(false);
+            }, token).ConfigureAwait(false);
+
+            if (token.IsCancellationRequested) return;
+
+            await _dispatcher.InvokeAsync(() =>
+                ApplySearchResults(hits, generation, querySnapshot, options, invalidRegex, isUserSearch: false));
         }
-        catch
+        catch (OperationCanceledException)
         {
+            // Superseded — keep prior results.
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.AppendFailure("RunSilentRefreshAsync", ex);
             // Keep prior results/status on silent failure — no flicker.
-            return;
         }
-
-        await _dispatcher.InvokeAsync(() => ApplySearchResults(hits, generation, invalidRegex));
+        finally
+        {
+            await _dispatcher.InvokeAsync(() =>
+            {
+                if (_disposed) return;
+                _silentRefreshInFlight = false;
+                _silentRefreshGate.EndAndHasPending();
+                if (_silentRefreshPending
+                    && !_uiRefreshPaused
+                    && !IsContextMenuOpen
+                    && !IsIndexing
+                    && !string.IsNullOrWhiteSpace(Query))
+                {
+                    _ = RunSilentRefreshAsync();
+                }
+            });
+        }
     }
 
-    private void ApplySearchResults(IReadOnlyList<FileEntry> hits, int generation, bool invalidRegex = false)
+    private void ApplySearchResults(
+        IReadOnlyList<FileEntry> hits,
+        int generation,
+        string querySnapshot,
+        SearchOptions options,
+        bool invalidRegex = false,
+        bool isUserSearch = false,
+        bool noDrivesSelected = false)
     {
-        // Ignore stale results if a newer search/refresh superseded this one
-        if (generation != _searchGeneration) return;
-
-        // Same ordered paths: keep row instances (selection / context menu).
-        // Unchanged only if Size + ModifiedUtc also match; otherwise update in place
-        // so SizeDisplay / ModifiedDisplay repaint without Clear().
-        if (SameOrderedPaths(Results, hits))
+        try
         {
-            if (!SameOrderedMetadata(Results, hits))
-                UpdateResultsMetadataInPlace(hits);
+            SearchOptions currentOptions;
+            try
+            {
+                currentOptions = BuildSearchOptions();
+            }
+            catch (Exception ex)
+            {
+                ErrorLog.AppendFailure("ApplySearchResults.BuildSearchOptions", ex);
+                if (isUserSearch && generation == _searchGeneration)
+                    IsSearching = false;
+                return;
+            }
 
-            IsSearching = false;
-            UpdateResultsStatus(invalidRegex);
-            return;
+            // Ignore stale results if a newer search/refresh superseded this one,
+            // or if the live query / options no longer match the captured request.
+            if (!SearchRequestGuard.ShouldApply(
+                    generation,
+                    _searchGeneration,
+                    querySnapshot,
+                    Query,
+                    options,
+                    currentOptions))
+            {
+                return;
+            }
+
+            // Same ordered paths: keep row instances (selection / context menu).
+            // Unchanged only if Size + ModifiedUtc also match; otherwise update in place
+            // so SizeDisplay / ModifiedDisplay repaint without Clear().
+            if (SameOrderedPaths(Results, hits))
+            {
+                if (!SameOrderedMetadata(Results, hits))
+                    UpdateResultsMetadataInPlace(hits);
+
+                if (isUserSearch)
+                    IsSearching = false;
+                UpdateResultsStatus(invalidRegex, noDrivesSelected);
+                return;
+            }
+
+            var selectedPath = SelectedItem?.FullPath;
+            var contextPath = ContextTarget?.FullPath;
+
+            Results.Clear();
+            foreach (var h in hits)
+                Results.Add(h);
+
+            // Preserve selection / context target when those paths still exist.
+            if (selectedPath is not null)
+            {
+                SelectedItem = Results.FirstOrDefault(r =>
+                    string.Equals(r.FullPath, selectedPath, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (contextPath is not null)
+            {
+                var stillThere = Results.FirstOrDefault(r =>
+                    string.Equals(r.FullPath, contextPath, StringComparison.OrdinalIgnoreCase));
+                if (stillThere is not null)
+                    ContextTarget = stillThere;
+                // else keep the captured ContextTarget so an open menu stays usable
+            }
+
+            // Only user searches may clear the spinner. Silent refresh never touched it.
+            if (isUserSearch)
+                IsSearching = false;
+            UpdateResultsStatus(invalidRegex, noDrivesSelected);
         }
-
-        var selectedPath = SelectedItem?.FullPath;
-        var contextPath = ContextTarget?.FullPath;
-
-        Results.Clear();
-        foreach (var h in hits)
-            Results.Add(h);
-
-        // Preserve selection / context target when those paths still exist.
-        if (selectedPath is not null)
+        catch (Exception ex)
         {
-            SelectedItem = Results.FirstOrDefault(r =>
-                string.Equals(r.FullPath, selectedPath, StringComparison.OrdinalIgnoreCase));
+            ErrorLog.AppendFailure("ApplySearchResults", ex);
+            if (isUserSearch && generation == _searchGeneration)
+                IsSearching = false;
         }
-
-        if (contextPath is not null)
-        {
-            var stillThere = Results.FirstOrDefault(r =>
-                string.Equals(r.FullPath, contextPath, StringComparison.OrdinalIgnoreCase));
-            if (stillThere is not null)
-                ContextTarget = stillThere;
-            // else keep the captured ContextTarget so an open menu stays usable
-        }
-
-        // User path turned the spinner on; silent path never did. Always clear here.
-        IsSearching = false;
-        UpdateResultsStatus(invalidRegex);
     }
 
-    private void UpdateResultsStatus(bool invalidRegex = false)
+    private void UpdateResultsStatus(bool invalidRegex = false, bool noDrivesSelected = false)
     {
         if (string.IsNullOrWhiteSpace(Query))
         {
-            StatusText = $"Ready — {_db.Count():N0} items indexed";
-        }
-        else if (invalidRegex)
-        {
-            StatusText = "Invalid regex";
-        }
-        else if (Results.Count >= _settings.MaxResults)
-        {
-            StatusText =
-                $"Showing {Results.Count:N0} results (limit reached — refine your search)";
+            var generation = Volatile.Read(ref _searchGeneration);
+            StatusText = "Ready";
+            _ = RefreshReadyStatusAsync(generation);
         }
         else
         {
-            StatusText = $"{Results.Count:N0} result(s)";
+            StatusText = SearchStatusFormatter.ForResults(
+                Results.Count,
+                _settings.MaxResults,
+                invalidRegex,
+                noDrivesSelected || NoDrivesSelected(),
+                Query,
+                _settings.MatchMode,
+                UseRegex);
         }
+    }
+
+    private bool NoDrivesSelected()
+        => (_settings.EnabledDrives?.Count ?? 0) == 0;
+
+    private int BumpSearchGeneration()
+    {
+        CancelSearchWork();
+        return Interlocked.Increment(ref _searchGeneration);
+    }
+
+    private void CancelSearchWork()
+    {
+        try { _userSearchCts?.Cancel(); } catch { /* already disposed */ }
+        try { _silentSearchCts?.Cancel(); } catch { /* already disposed */ }
+    }
+
+    private CancellationToken ReplaceUserSearchCts()
+    {
+        var next = new CancellationTokenSource();
+        var prev = Interlocked.Exchange(ref _userSearchCts, next);
+        try { prev?.Cancel(); } catch { /* ignore */ }
+        try { prev?.Dispose(); } catch { /* ignore */ }
+        return next.Token;
+    }
+
+    private CancellationToken ReplaceSilentSearchCts()
+    {
+        var next = new CancellationTokenSource();
+        var prev = Interlocked.Exchange(ref _silentSearchCts, next);
+        try { prev?.Cancel(); } catch { /* ignore */ }
+        try { prev?.Dispose(); } catch { /* ignore */ }
+        return next.Token;
+    }
+
+    private async Task RefreshReadyStatusAsync(int generation)
+    {
+        long count;
+        try
+        {
+            count = await Task.Run(() => _db.Count()).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.AppendFailure("RefreshReadyStatusAsync", ex);
+            return;
+        }
+
+        await _dispatcher.InvokeAsync(() =>
+        {
+            if (_disposed) return;
+            if (generation != _searchGeneration) return;
+            if (!string.IsNullOrWhiteSpace(Query)) return;
+            StatusText = SearchStatusFormatter.ReadyIndexed(count);
+        });
+    }
+
+    private void SubscribePowerModeChanged()
+    {
+        try
+        {
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            _powerEventsSubscribed = true;
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.AppendFailure("SubscribePowerModeChanged", ex);
+        }
+    }
+
+    /// <summary>Unsubscribe sleep/wake notifications. Safe to call more than once.</summary>
+    public void UnsubscribePowerModeChanged()
+    {
+        if (!_powerEventsSubscribed) return;
+        try
+        {
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.AppendFailure("UnsubscribePowerModeChanged", ex);
+        }
+        finally
+        {
+            _powerEventsSubscribed = false;
+        }
+    }
+
+    private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode != PowerModes.Resume) return;
+        if (_disposed) return;
+
+        var serial = Interlocked.Increment(ref _resumeRefreshSerial);
+        _dispatcher.BeginInvoke(new Action(async () =>
+        {
+            try
+            {
+                // Let drives / OneDrive settle after wake before re-querying.
+                await Task.Delay(TimeSpan.FromSeconds(5)).ConfigureAwait(true);
+                if (_disposed) return;
+                if (serial != Volatile.Read(ref _resumeRefreshSerial)) return;
+                OnSystemResumed();
+            }
+            catch (Exception ex)
+            {
+                ErrorLog.AppendFailure("OnPowerModeChanged", ex);
+            }
+        }));
+    }
+
+    /// <summary>
+    /// Hook after system resume. Re-runs the current query without mutating the index.
+    /// Indexer / watcher code can extend this later.
+    /// </summary>
+    public void OnSystemResumed()
+    {
+        if (_disposed) return;
+        if (IsIndexing) return;
+        if (string.IsNullOrWhiteSpace(Query)) return;
+        if (IsContextMenuOpen || _uiRefreshPaused)
+        {
+            _silentRefreshPending = true;
+            _silentRefreshGate.Defer();
+            return;
+        }
+        _ = RunSilentRefreshAsync();
     }
 
     private static bool SameOrderedPaths(IList<FileEntry> current, IReadOnlyList<FileEntry> hits)
@@ -1513,7 +1782,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         Interlocked.Increment(ref _searchGeneration);
+        Interlocked.Increment(ref _resumeRefreshSerial);
+        CancelSearchWork();
+        try { _userSearchCts?.Dispose(); } catch { /* ignore */ }
+        try { _silentSearchCts?.Dispose(); } catch { /* ignore */ }
+        _userSearchCts = null;
+        _silentSearchCts = null;
+        UnsubscribePowerModeChanged();
         _debounce.Stop();
         _openingTimer?.Stop();
         _watcher.IndexMutated -= OnIndexMutated;
