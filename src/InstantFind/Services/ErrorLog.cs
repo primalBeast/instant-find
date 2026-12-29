@@ -162,7 +162,17 @@ public static class ErrorLog
     private static void AppendLineLocked(string text)
     {
         lock (AppendGate)
-            File.AppendAllText(LogPath, text);
+        {
+            // FileShare.ReadWrite: parallel readers (tests / log viewers) must not make
+            // AppendAllText fail with a sharing violation and silently drop the line.
+            using var stream = new FileStream(
+                LogPath,
+                FileMode.Append,
+                FileAccess.Write,
+                FileShare.ReadWrite);
+            using var writer = new StreamWriter(stream);
+            writer.Write(text);
+        }
     }
 
     private static void AppendExceptionDetails(StringBuilder sb, Exception? ex)
