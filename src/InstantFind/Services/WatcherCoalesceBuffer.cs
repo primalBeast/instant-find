@@ -79,4 +79,19 @@ public sealed class WatcherCoalesceBuffer
             return (deletes, upserts);
         }
     }
+
+    /// <summary>Put a drained snapshot back (pause / rebuild must not drop pending ops).</summary>
+    public void Requeue(IEnumerable<string> deletes, IEnumerable<string> upserts)
+    {
+        if (deletes is not null)
+        {
+            foreach (var path in deletes)
+                EnqueueDelete(path);
+        }
+        if (upserts is not null)
+        {
+            foreach (var path in upserts)
+                EnqueueUpsert(path);
+        }
+    }
 }
