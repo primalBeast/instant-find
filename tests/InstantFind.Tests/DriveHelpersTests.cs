@@ -96,17 +96,23 @@ public class DriveHelpersTests
     [Fact]
     public void FilterIndexableRoots_drops_unc()
     {
+        // Use the machine's system drive so the assertion does not depend on D: existing.
+        var systemFolder = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        var systemRoot = Path.GetPathRoot(systemFolder);
+        Assert.False(string.IsNullOrWhiteSpace(systemRoot));
+        var localData = Path.Combine(systemRoot!, "Data");
+
         var roots = new[]
         {
-            @"C:\",
+            systemRoot!,
             @"\\fileserver\docs",
-            @"D:\Data",
+            localData,
             @"\\another\share\path"
         };
         var filtered = DriveHelpers.FilterIndexableRoots(roots);
         Assert.Equal(2, filtered.Count);
-        Assert.Contains(@"C:\", filtered);
-        Assert.Contains(@"D:\Data", filtered);
+        Assert.Contains(systemRoot!, filtered);
+        Assert.Contains(localData, filtered);
         Assert.DoesNotContain(filtered, r => DriveHelpers.IsUncPath(r));
     }
 
