@@ -164,14 +164,25 @@ public static class ErrorLog
         lock (AppendGate)
         {
             // FileShare.ReadWrite: parallel readers (tests / log viewers) must not make
-            // AppendAllText fail with a sharing violation and silently drop the line.
-            using var stream = new FileStream(
-                LogPath,
-                FileMode.Append,
-                FileAccess.Write,
-                FileShare.ReadWrite);
-            using var writer = new StreamWriter(stream);
-            writer.Write(text);
+            // the append fail with a sharing violation and silently drop the line.
+            for (var attempt = 1; attempt <= 8; attempt++)
+            {
+                try
+                {
+                    using var stream = new FileStream(
+                        LogPath,
+                        FileMode.Append,
+                        FileAccess.Write,
+                        FileShare.ReadWrite);
+                    using var writer = new StreamWriter(stream);
+                    writer.Write(text);
+                    return;
+                }
+                catch (IOException) when (attempt < 8)
+                {
+                    Thread.Sleep(15 * attempt);
+                }
+            }
         }
     }
 
