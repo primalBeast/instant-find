@@ -12,6 +12,7 @@ namespace InstantFind.Services;
 public static class ErrorLog
 {
     public const string FileName = "InstantFind-error.log";
+    private static readonly object AppendGate = new();
 
     /// <summary>Folder containing the running executable (portable unzip location).</summary>
     public static string ExeDirectory
@@ -122,7 +123,7 @@ public static class ErrorLog
             AppendExceptionDetails(sb, ex);
 
             sb.AppendLine();
-            File.AppendAllText(LogPath, sb.ToString());
+            AppendLineLocked(sb.ToString());
         }
         catch
         {
@@ -149,13 +150,19 @@ public static class ErrorLog
             sb.AppendLine($".NET: {Environment.Version}");
             AppendExceptionDetails(sb, ex);
             sb.AppendLine();
-            File.AppendAllText(LogPath, sb.ToString());
+            AppendLineLocked(sb.ToString());
             StartupLog.Append("UnhandledException", $"{source} terminating={isTerminating} type={ex?.GetType().FullName}");
         }
         catch
         {
             // Never let logging crash the app
         }
+    }
+
+    private static void AppendLineLocked(string text)
+    {
+        lock (AppendGate)
+            File.AppendAllText(LogPath, text);
     }
 
     private static void AppendExceptionDetails(StringBuilder sb, Exception? ex)
@@ -193,7 +200,7 @@ public static class ErrorLog
             if (skippedLocked > 0)
                 sb.AppendLine($"SkippedLocked: {skippedLocked}");
             sb.AppendLine();
-            File.AppendAllText(LogPath, sb.ToString());
+            AppendLineLocked(sb.ToString());
         }
         catch { }
     }
