@@ -12,6 +12,7 @@ namespace InstantFind.Services;
 public static class ErrorLog
 {
     public const string FileName = "InstantFind-error.log";
+    private static readonly object AppendGate = new();
 
     /// <summary>Folder containing the running executable (portable unzip location).</summary>
     public static string ExeDirectory
@@ -122,7 +123,7 @@ public static class ErrorLog
             AppendExceptionDetails(sb, ex);
 
             sb.AppendLine();
-            File.AppendAllText(LogPath, sb.ToString());
+            AppendLineLocked(sb.ToString());
         }
         catch
         {
@@ -149,12 +150,39 @@ public static class ErrorLog
             sb.AppendLine($".NET: {Environment.Version}");
             AppendExceptionDetails(sb, ex);
             sb.AppendLine();
-            File.AppendAllText(LogPath, sb.ToString());
+            AppendLineLocked(sb.ToString());
             StartupLog.Append("UnhandledException", $"{source} terminating={isTerminating} type={ex?.GetType().FullName}");
         }
         catch
         {
             // Never let logging crash the app
+        }
+    }
+
+    private static void AppendLineLocked(string text)
+    {
+        lock (AppendGate)
+        {
+            // FileShare.ReadWrite: parallel readers (tests / log viewers) must not make
+            // the append fail with a sharing violation and silently drop the line.
+            for (var attempt = 1; attempt <= 8; attempt++)
+            {
+                try
+                {
+                    using var stream = new FileStream(
+                        LogPath,
+                        FileMode.Append,
+                        FileAccess.Write,
+                        FileShare.ReadWrite);
+                    using var writer = new StreamWriter(stream);
+                    writer.Write(text);
+                    return;
+                }
+                catch (IOException) when (attempt < 8)
+                {
+                    Thread.Sleep(15 * attempt);
+                }
+            }
         }
     }
 
@@ -193,7 +221,7 @@ public static class ErrorLog
             if (skippedLocked > 0)
                 sb.AppendLine($"SkippedLocked: {skippedLocked}");
             sb.AppendLine();
-            File.AppendAllText(LogPath, sb.ToString());
+            AppendLineLocked(sb.ToString());
         }
         catch { }
     }
