@@ -248,13 +248,12 @@ internal static class CrawlListing
         var isDir = entry.IsDirectory;
         if (isDir)
         {
-            // Junctions / mount points stay skipped. OneDrive* and Recall flags still enter.
+            // Junctions / symlinks stay skipped. Only a Cloud Files reparse tag enters.
             if (!ReparseCrawlGate.ShouldEnterDirectoryReparsePoint(entry.FullPath, entry.Attributes))
                 return CrawlConsumeResult.SkippedIntentional;
 
-            if (excludeNames.Contains(entry.Name))
-                return CrawlConsumeResult.SkippedIntentional;
-            if (ExcludePaths.IsUnderAny(entry.FullPath, excludePrefixes))
+            // Same predicate live FileSystemWatcher updates use.
+            if (ExcludePaths.IsExcludedByCrawlRules(entry.FullPath, excludeNames, excludePrefixes))
                 return CrawlConsumeResult.SkippedIntentional;
 
             pending.Enqueue(entry.FullPath);

@@ -181,7 +181,10 @@ public sealed class FileWatcherService : IDisposable
             return true;
         if (DriveHelpers.IsRemoteRoot(path))
             return true;
-        return NoisyPathHeuristics.ShouldIgnoreLive(path, GetExcludePrefixes());
+        // Same directory-name and path-prefix excludes as the full crawl.
+        if (ExcludePaths.IsExcludedByCrawlRules(path, _settings.ExcludedDirectoryNames, GetExcludePrefixes()))
+            return true;
+        return NoisyPathHeuristics.IsNoisy(path);
     }
 
     // Filter excludes can change at runtime; refresh the cached list at most every ~2s.
