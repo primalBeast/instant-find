@@ -97,6 +97,20 @@ public class WatcherCoalesceBufferTests
     }
 
     [Fact]
+    public void Requeue_restores_drained_ops()
+    {
+        var b = new WatcherCoalesceBuffer();
+        b.EnqueueDelete(@"C:\Data\gone.txt");
+        b.EnqueueUpsert(@"C:\Data\new.txt");
+        var (deletes, upserts) = b.Drain();
+        Assert.Equal(0, b.Count);
+        b.Requeue(deletes, upserts);
+        var (d2, u2) = b.Drain();
+        Assert.Contains(@"C:\Data\gone.txt", d2);
+        Assert.Contains(@"C:\Data\new.txt", u2);
+    }
+
+    [Fact]
     public void Blank_paths_are_ignored()
     {
         var b = new WatcherCoalesceBuffer();

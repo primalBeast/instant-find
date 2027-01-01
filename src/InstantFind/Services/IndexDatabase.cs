@@ -7,6 +7,7 @@ namespace InstantFind.Services;
 
 /// <summary>
 /// SQLite + FTS5 index. User-mode only; database lives in %AppData%\InstantFind.
+/// Writer connection holds <see cref="_writeLock"/>; each read opens its own ReadOnly WAL connection.
 /// </summary>
 public sealed class IndexDatabase : IDisposable
 {
@@ -15,17 +16,26 @@ public sealed class IndexDatabase : IDisposable
     public string LastSearchRoute { get; private set; } = "fts";
 
     public const string RebuildFileName = "index-rebuild.db";
+    public const string BackupFileName = "index.db.bak";
 
-    private readonly string _connectionString;
+    private readonly string _writeConnectionString;
+    private readonly string _readConnectionString;
     private readonly object _writeLock = new();
+    private readonly object _readerGate = new();
+    private readonly ManualResetEventSlim _readsAllowed = new(true);
+    private readonly PathExistenceProbe _probe;
+    private readonly List<SqliteConnection> _openReaders = new();
     private SqliteConnection? _connection;
+    private int _activeReaders;
+    private int _readsBlocked;
 
     public string DatabasePath { get; }
 
-    public IndexDatabase(string databasePath)
+    public IndexDatabase(string databasePath, PathExistenceProbe? probe = null)
     {
         DatabasePath = databasePath;
-        _connectionString = new SqliteConnectionStringBuilder
+        _probe = probe ?? PathExistenceProbe.Default;
+        _writeConnectionString = new SqliteConnectionStringBuilder
         {
             DataSource = databasePath,
             Mode = SqliteOpenMode.ReadWriteCreate,
@@ -35,6 +45,14 @@ public sealed class IndexDatabase : IDisposable
             Pooling = false,
             DefaultTimeout = 5 // seconds; pairs with PRAGMA busy_timeout
         }.ToString();
+        _readConnectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Cache = SqliteCacheMode.Private,
+            Pooling = false,
+            DefaultTimeout = 5
+        }.ToString();
     }
 
     /// <summary>Path of the side-by-side rebuild temp DB (e.g. index-rebuild.db).</summary>
@@ -43,6 +61,13 @@ public sealed class IndexDatabase : IDisposable
         var dir = Path.GetDirectoryName(liveDatabasePath)
                   ?? throw new ArgumentException("Invalid database path.", nameof(liveDatabasePath));
         return Path.Combine(dir, RebuildFileName);
+    }
+
+    public static string GetBackupPath(string liveDatabasePath)
+    {
+        var dir = Path.GetDirectoryName(liveDatabasePath)
+                  ?? throw new ArgumentException("Invalid database path.", nameof(liveDatabasePath));
+        return Path.Combine(dir, BackupFileName);
     }
 
     /// <summary>
@@ -57,15 +82,21 @@ public sealed class IndexDatabase : IDisposable
 
     public void Open()
     {
-        if (_connection is not null)
+        if (_connection is not null && ProbeWriterHealthy())
             return;
 
+        if (_connection is not null || Volatile.Read(ref _activeReaders) > 0)
+            Close();
+
+        var existed = File.Exists(DatabasePath);
         Exception? last = null;
         for (int attempt = 1; attempt <= 8; attempt++)
         {
             try
             {
-                var conn = new SqliteConnection(_connectionString);
+                var conn = new SqliteConnection(existed
+                    ? WriteExistingConnectionString()
+                    : _writeConnectionString);
                 conn.Open();
                 _connection = conn;
                 last = null;
@@ -80,7 +111,10 @@ public sealed class IndexDatabase : IDisposable
         }
 
         if (_connection is null)
+        {
+            // Never create a replacement empty DB when an existing path failed to open.
             throw last ?? new IOException("Failed to open index database after retries: " + DatabasePath);
+        }
 
         using var cmd = _connection.CreateCommand();
         cmd.CommandText = """
@@ -132,24 +166,60 @@ public sealed class IndexDatabase : IDisposable
         cmd.ExecuteNonQuery();
 
         EnsureSchemaMigrations();
+        UnblockReads();
     }
 
     /// <summary>True while a live SqliteConnection is open.</summary>
     public bool IsOpen => _connection is not null;
 
+    /// <summary>Close and reopen after a faulted handle, I/O error, or sleep/wake.</summary>
+    public void Reopen()
+    {
+        Close();
+        Open();
+    }
+
+    /// <summary>Probe the live DB; reopen if the handle is faulted.</summary>
+    public bool ProbeAndReopenIfNeeded()
+    {
+        try
+        {
+            if (_connection is not null && ProbeWriterHealthy())
+                return true;
+        }
+        catch
+        {
+            // fall through to reopen
+        }
+
+        try
+        {
+            Reopen();
+            return IsOpen;
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.AppendFailure("IndexDbProbeReopen", ex, failedPath: DatabasePath, liveDbPath: DatabasePath);
+            return false;
+        }
+    }
+
     /// <summary>
-    /// Fully close and release the live SQLite connection (checkpoint WAL, close, dispose, null out,
+    /// Fully close and release writer + reader connections (checkpoint WAL, close, dispose, null out,
     /// clear pools). Must run before any File.Replace / Move / Delete of index.db or -wal/-shm.
+    /// New reads block until the next successful Open().
     /// </summary>
     public void Close()
     {
+        BlockReadsAndDrain();
+        DisposeOpenReaders();
+
         lock (_writeLock)
         {
             if (_connection is not null)
             {
                 try
                 {
-                    // Flush WAL so the main file is consistent and locks release before swap/delete
                     using var cmd = _connection.CreateCommand();
                     cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
                     cmd.ExecuteNonQuery();
@@ -162,7 +232,6 @@ public sealed class IndexDatabase : IDisposable
             }
         }
 
-        // Belt-and-suspenders: release any pooled/native handles before file ops
         try { SqliteConnection.ClearAllPools(); } catch { }
     }
 
@@ -173,6 +242,7 @@ public sealed class IndexDatabase : IDisposable
     /// Atomically replace the live DB file with a successful rebuild DB.
     /// Ensures this instance is fully Closed first (WAL checkpoint + dispose + clear pools),
     /// deletes live/rebuild -wal/-shm, then File.Replace with longer retries for AV scanners.
+    /// Keeps one backup of the previous index (index.db.bak).
     /// Caller should Open() after success (or after failure to keep previous index).
     /// </summary>
     public void ReplaceWithRebuildFile(string rebuildDatabasePath)
@@ -180,36 +250,33 @@ public sealed class IndexDatabase : IDisposable
         if (string.Equals(rebuildDatabasePath, DatabasePath, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Rebuild path must differ from live database path.");
 
-        // Never swap while our own live connection (or pool) still holds index.db
         Close();
 
         LastFailedFilePath = null;
 
-        // Encourage release of any lingering native handles before file ops
         GC.Collect();
         GC.WaitForPendingFinalizers();
         try { SqliteConnection.ClearAllPools(); } catch { }
 
-        const int maxAttempts = 20; // ~2s at 100ms — AV scanners often release quickly after close
+        const int maxAttempts = 20;
         const int delayMs = 100;
         Exception? last = null;
         for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
             try
             {
-                // Drop WAL/SHM sidecars so the main file is consistent before swap.
                 TryDeleteSidecars(DatabasePath);
                 TryDeleteSidecars(rebuildDatabasePath);
 
-                var dir = Path.GetDirectoryName(DatabasePath)!;
-                var backup = Path.Combine(dir, "index.db.bak");
+                var backup = GetBackupPath(DatabasePath);
                 TryDeleteSqliteFiles(backup);
 
                 if (File.Exists(DatabasePath))
                 {
                     LastFailedFilePath = DatabasePath;
                     File.Replace(rebuildDatabasePath, DatabasePath, backup, ignoreMetadataErrors: true);
-                    TryDeleteSqliteFiles(backup);
+                    // Keep index.db.bak — one previous-index backup after a successful swap.
+                    TryDeleteSidecars(backup);
                 }
                 else
                 {
@@ -217,7 +284,6 @@ public sealed class IndexDatabase : IDisposable
                     File.Move(rebuildDatabasePath, DatabasePath);
                 }
 
-                // Sidecars for the new live file come from the rebuild copy; drop stale ones
                 TryDeleteSidecars(DatabasePath);
                 TryDeleteSqliteFiles(rebuildDatabasePath);
                 LastFailedFilePath = null;
@@ -250,7 +316,6 @@ public sealed class IndexDatabase : IDisposable
     {
         if (ex is IOException io)
         {
-            // ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33
             var hr = io.HResult & 0xFFFF;
             if (hr is 32 or 33) return true;
             var msg = io.Message ?? "";
@@ -274,9 +339,13 @@ public sealed class IndexDatabase : IDisposable
 
     public long Count()
     {
-        using var cmd = Conn().CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM files;";
-        return (long)(cmd.ExecuteScalar() ?? 0L);
+        return WithReadRetry(() =>
+        {
+            using var lease = AcquireRead();
+            using var cmd = lease.Connection.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM files;";
+            return (long)(cmd.ExecuteScalar() ?? 0L);
+        });
     }
 
     public void UpsertBatch(IReadOnlyList<FileEntry> entries, CancellationToken ct = default)
@@ -311,7 +380,6 @@ public sealed class IndexDatabase : IDisposable
 
             for (int i = 0; i < entries.Count; i++)
             {
-                // Check often so Cancel does not sit behind a large batch.
                 if ((i & 31) == 0)
                     ct.ThrowIfCancellationRequested();
 
@@ -375,15 +443,29 @@ public sealed class IndexDatabase : IDisposable
 
 
     /// <summary>
-    /// Batched prune: remove indexed paths under <paramref name="prefix"/> that no longer
-    /// exist on disk. Returns number of rows deleted.
+    /// Batched prune: remove indexed paths under <paramref name="prefix"/> that probe as Missing.
+    /// Unknown / not-ready rows are kept. A null/empty prefix never walks the whole index.
+    /// Probes every row under the root first, then applies the mass-delete guard
+    /// before any delete. The 25% guard runs only when at least 20 rows were checked.
     /// </summary>
     public int PruneMissing(string? prefix = null, int batchSize = 500, CancellationToken ct = default)
     {
-        var deleted = 0;
-        var normalized = string.IsNullOrWhiteSpace(prefix)
-            ? null
-            : IndexPathHelpers.NormalizePrefix(prefix);
+        if (string.IsNullOrWhiteSpace(prefix))
+        {
+            ErrorLog.AppendNote("PruneMissing", "Skipped prune: root prefix was null or empty (whole-index prune is disabled). deleted=0 skipped=0 aborted=0.");
+            return 0;
+        }
+
+        if (!_probe.IsRootReady(prefix) && _probe.Probe(prefix) != PathProbeResult.Exists)
+        {
+            ErrorLog.AppendNote("PruneMissing", "Skipped prune: root is not ready. deleted=0 skipped=0 aborted=0.", prefix);
+            return 0;
+        }
+
+        var probed = 0;
+        var unknown = 0;
+        var missingIds = new List<long>();
+        var normalized = IndexPathHelpers.NormalizePrefix(prefix);
 
         long lastId = 0;
         while (!ct.IsCancellationRequested)
@@ -392,30 +474,18 @@ public sealed class IndexDatabase : IDisposable
             lock (_writeLock)
             {
                 using var cmd = Conn().CreateCommand();
-                if (normalized is null)
-                {
-                    cmd.CommandText = """
-                        SELECT id, path FROM files
-                        WHERE id > $last
-                        ORDER BY id
-                        LIMIT $limit;
-                        """;
-                }
-                else
-                {
-                    var patterns = IndexPathHelpers.BuildDeletePatterns(normalized);
-                    cmd.CommandText = """
-                        SELECT id, path FROM files
-                        WHERE id > $last
-                          AND (path = $exact OR path LIKE $pathLike ESCAPE '\'
-                               OR directory = $exact OR directory LIKE $dirLike ESCAPE '\')
-                        ORDER BY id
-                        LIMIT $limit;
-                        """;
-                    cmd.Parameters.AddWithValue("$exact", patterns.Exact);
-                    cmd.Parameters.AddWithValue("$pathLike", patterns.PathLike);
-                    cmd.Parameters.AddWithValue("$dirLike", patterns.DirectoryLike);
-                }
+                var patterns = IndexPathHelpers.BuildDeletePatterns(normalized);
+                cmd.CommandText = """
+                    SELECT id, path FROM files
+                    WHERE id > $last
+                      AND (path = $exact OR path LIKE $pathLike ESCAPE '\'
+                           OR directory = $exact OR directory LIKE $dirLike ESCAPE '\')
+                    ORDER BY id
+                    LIMIT $limit;
+                    """;
+                cmd.Parameters.AddWithValue("$exact", patterns.Exact);
+                cmd.Parameters.AddWithValue("$pathLike", patterns.PathLike);
+                cmd.Parameters.AddWithValue("$dirLike", patterns.DirectoryLike);
                 cmd.Parameters.AddWithValue("$last", lastId);
                 cmd.Parameters.AddWithValue("$limit", batchSize);
 
@@ -427,76 +497,112 @@ public sealed class IndexDatabase : IDisposable
             if (batch.Count == 0)
                 break;
 
-            var missingIds = new List<long>();
             foreach (var (id, path) in batch)
             {
                 lastId = id;
-                try
-                {
-                    if (!File.Exists(path) && !Directory.Exists(path))
-                        missingIds.Add(id);
-                }
-                catch
-                {
-                    // If we cannot probe, leave the row
-                }
-            }
-
-            if (missingIds.Count > 0)
-            {
-                lock (_writeLock)
-                {
-                    using var tx = Conn().BeginTransaction();
-                    using var cmd = Conn().CreateCommand();
-                    cmd.Transaction = tx;
-                    cmd.CommandText = "DELETE FROM files WHERE id = $id;";
-                    var pId = cmd.Parameters.Add("$id", SqliteType.Integer);
-                    foreach (var id in missingIds)
-                    {
-                        pId.Value = id;
-                        cmd.ExecuteNonQuery();
-                    }
-                    tx.Commit();
-                }
-                deleted += missingIds.Count;
+                probed++;
+                var result = _probe.Probe(path);
+                if (result == PathProbeResult.Missing && _probe.IsParentReachable(path))
+                    missingIds.Add(id);
+                else if (result == PathProbeResult.Unknown)
+                    unknown++;
             }
         }
 
+        if (ct.IsCancellationRequested)
+        {
+            ErrorLog.AppendNote(
+                "PruneMissing",
+                $"Prune cancelled before delete. deleted=0 probed={probed} skippedUnknown={unknown} missing={missingIds.Count} aborted=1.",
+                prefix);
+            return 0;
+        }
+
+        if (IndexSwapGuard.IsMassDelete(probed, missingIds.Count))
+        {
+            ErrorLog.AppendNote(
+                "PruneMissing",
+                $"Aborted prune: {missingIds.Count} of {probed} probed rows looked Missing (>25%, min 20 rows). deleted=0 skippedUnknown={unknown} aborted=1.",
+                prefix);
+            return 0;
+        }
+
+        var deleted = 0;
+        for (int offset = 0; offset < missingIds.Count; offset += batchSize)
+        {
+            ct.ThrowIfCancellationRequested();
+            var slice = missingIds.Skip(offset).Take(batchSize).ToList();
+            lock (_writeLock)
+            {
+                using var tx = Conn().BeginTransaction();
+                using var cmd = Conn().CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "DELETE FROM files WHERE id = $id;";
+                var pId = cmd.Parameters.Add("$id", SqliteType.Integer);
+                foreach (var id in slice)
+                {
+                    pId.Value = id;
+                    cmd.ExecuteNonQuery();
+                }
+                tx.Commit();
+            }
+            deleted += slice.Count;
+        }
+
+        ErrorLog.AppendNote(
+            "PruneMissing",
+            $"Prune finished. deleted={deleted} probed={probed} skippedUnknown={unknown} missing={missingIds.Count} aborted=0.",
+            prefix);
         return deleted;
     }
 
-    /// <summary>Delete specific paths if they no longer exist; returns deleted paths.</summary>
+    /// <summary>
+    /// Read-only probe of the given paths. Returns those that are Missing.
+    /// Does not delete index rows (silent refresh must stay read-only).
+    /// Unknown / not-ready paths are omitted so callers keep the row.
+    /// </summary>
     public IReadOnlyList<string> PruneMissingPaths(IEnumerable<string> paths)
     {
-        var removed = new List<string>();
+        using var lease = AcquireRead();
+        var missing = new List<string>();
         foreach (var path in paths)
         {
             try
             {
-                if (File.Exists(path) || Directory.Exists(path))
-                    continue;
+                if (_probe.Probe(path) == PathProbeResult.Missing && _probe.IsParentReachable(path))
+                    missing.Add(path);
             }
             catch
             {
-                continue;
+                // Unknown — keep the row / hit
             }
-
-            DeleteByPath(path);
-            removed.Add(path);
         }
-        return removed;
+        return missing;
+    }
+
+    /// <summary>True when the indexed row for <paramref name="path"/> is a directory.</summary>
+    public bool IsIndexedDirectory(string path)
+    {
+        using var lease = AcquireRead();
+        using var cmd = lease.Connection.CreateCommand();
+        cmd.CommandText = "SELECT is_directory FROM files WHERE path = $path LIMIT 1;";
+        cmd.Parameters.AddWithValue("$path", path);
+        var value = cmd.ExecuteScalar();
+        return value is not null && value is not DBNull && Convert.ToInt64(value) != 0;
     }
 
     public IReadOnlyList<FileEntry> Search(ParsedQuery query, int maxResults, bool includeDirectories, SearchOptions? options = null)
     {
+        return WithReadRetry(() => SearchCore(query, maxResults, includeDirectories, options));
+    }
+
+    private IReadOnlyList<FileEntry> SearchCore(ParsedQuery query, int maxResults, bool includeDirectories, SearchOptions? options)
+    {
         options ??= new SearchOptions { MatchMode = query.Mode };
 
-        // No enabled drives → nothing visible
         if (options.EnabledDrivePrefixes.Count == 0)
             return Array.Empty<FileEntry>();
 
-        // Match Case / Whole Word / wildcards / regex / NOT / quoted exact-name → leave FTS.
-        // PathScope alone does NOT leave FTS — keep FTS + SQL path prefix filter.
         bool leaveFts = options.MatchCase || options.WholeWord || query.HasWildcards
                         || query.UseRegex || query.HasNotTerms || query.ExactNameTerms.Count > 0;
         if (leaveFts)
@@ -507,7 +613,6 @@ public sealed class IndexDatabase : IDisposable
 
         var results = new List<FileEntry>();
         var fts = QueryParser.BuildFtsMatch(query);
-        // Terms with FTS unicode61 separators (_, -, etc.) → LIKE so literals are required.
         if (fts is null && query.Terms.Count > 0)
         {
             LastSearchRoute = "like";
@@ -516,8 +621,9 @@ public sealed class IndexDatabase : IDisposable
 
         LastSearchRoute = "fts";
 
-        using var cmd = Conn().CreateCommand();
-        cmd.CommandTimeout = 60; // always finish; never hang the UI spinner forever
+        using var lease = AcquireRead();
+        using var cmd = lease.Connection.CreateCommand();
+        cmd.CommandTimeout = 60;
         var sql = new System.Text.StringBuilder();
         sql.Append("""
             SELECT f.id, f.name, f.path, f.directory, f.extension, f.size, f.modified_utc, f.is_directory, f.attributes
@@ -552,7 +658,6 @@ public sealed class IndexDatabase : IDisposable
         AppendExcludeFilter(where, cmd, options.ExcludePathPrefixes, alias: "f.");
         AppendSizeDateFilters(where, cmd, query, alias: "f.");
 
-        // Empty query with only ext: or completely empty — allow browsing limited set
         if (where.Count == 0 && string.IsNullOrWhiteSpace(query.Raw))
             return results;
 
@@ -566,8 +671,6 @@ public sealed class IndexDatabase : IDisposable
         try
         {
             using var reader = cmd.ExecuteReader();
-            // Plain FTS: skip redundant per-row Matches when filters are fully in SQL.
-            // Size/date/ext/path are in SQL; NOT terms leave FTS above.
             while (reader.Read())
             {
                 var entry = ReadEntry(reader);
@@ -576,11 +679,25 @@ public sealed class IndexDatabase : IDisposable
                     break;
             }
         }
-        catch (SqliteException)
+        catch (SqliteException ex) when (IsFtsSyntaxError(ex))
         {
-            // Bad FTS syntax — fall back to LIKE search
             LastSearchRoute = "like";
             return SearchWithLike(query, maxResults, includeDirectories, options);
+        }
+
+        if (results.Count == 0 && !string.IsNullOrEmpty(fts))
+        {
+            long filesCount = 0;
+            try { filesCount = CountUnlocked(); } catch { }
+            if (filesCount > 0)
+            {
+                ErrorLog.AppendNote(
+                    "FtsDesync",
+                    $"FTS returned 0 hits while files has {filesCount} rows; falling back to LIKE.",
+                    DatabasePath);
+                LastSearchRoute = "like";
+                return SearchWithLike(query, maxResults, includeDirectories, options);
+            }
         }
 
         return results;
@@ -597,8 +714,9 @@ public sealed class IndexDatabase : IDisposable
         SearchOptions options)
     {
         var results = new List<FileEntry>();
-        using var cmd = Conn().CreateCommand();
-        cmd.CommandTimeout = 60; // always finish; never hang the UI spinner forever
+        using var lease = AcquireRead();
+        using var cmd = lease.Connection.CreateCommand();
+        cmd.CommandTimeout = 60;
         var sql = new System.Text.StringBuilder();
         sql.Append("""
             SELECT id, name, path, directory, extension, size, modified_utc, is_directory, attributes
@@ -608,7 +726,6 @@ public sealed class IndexDatabase : IDisposable
         var where = new List<string>();
         var termClauses = new List<string>();
 
-        // Regex: optional literal alphanumeric LIKE prefilter on name; refine in memory
         bool regexMode = query.UseRegex;
         bool regexPathOnly = regexMode && string.IsNullOrEmpty(query.RegexPattern)
                              && !string.IsNullOrEmpty(query.PathScope);
@@ -618,7 +735,6 @@ public sealed class IndexDatabase : IDisposable
 
         if (regexMode && regexLiteral is not null)
         {
-            // Prefilter: name LIKE %literal% (never unbounded full-table when a literal exists)
             string nameExpr = options.MatchCase ? "name" : "LOWER(name)";
             string likeExpr = options.MatchCase ? "$regexLit" : "LOWER($regexLit)";
             termClauses.Add($"{nameExpr} LIKE {likeExpr} ESCAPE '\\'");
@@ -634,7 +750,6 @@ public sealed class IndexDatabase : IDisposable
             bool isWildcard = term.Contains('*') || term.Contains('?');
             bool isPathTerm = QueryParser.IsPathTerm(term);
 
-            // Everything-like \72: filter on path only (segment-prefix refined in Matches)
             if (isPathTerm)
             {
                 string pathExpr = options.MatchCase ? "path" : "LOWER(path)";
@@ -647,7 +762,6 @@ public sealed class IndexDatabase : IDisposable
                 continue;
             }
 
-            // Quoted exact file-name: name equality only (not path substring).
             if (query.ExactNameTerms.Contains(term))
             {
                 if (options.MatchCase)
@@ -660,8 +774,6 @@ public sealed class IndexDatabase : IDisposable
 
             if (options.WholeWord && !isWildcard)
             {
-                // Exact = match on name or path segment via LIKE boundaries is refined in-memory;
-                // SQL uses name = / LOWER(name) = for primary filter.
                 if (options.MatchCase)
                 {
                     termClauses.Add($"(name = {pname} OR path = {pname} OR path LIKE {pname}_seg ESCAPE '\\')");
@@ -672,7 +784,6 @@ public sealed class IndexDatabase : IDisposable
                 {
                     termClauses.Add($"(LOWER(name) = LOWER({pname}) OR LOWER(path) = LOWER({pname}) OR LOWER(path) LIKE LOWER({pname}_seg) ESCAPE '\\')");
                     cmd.Parameters.AddWithValue(pname, term);
-                    // Match ...\term or ...\term\... or ...\term.ext — refine in-memory
                     cmd.Parameters.AddWithValue(pname + "_seg", "%\\" + QueryParser.EscapeLikeLiteral(term) + "%");
                 }
             }
@@ -682,8 +793,6 @@ public sealed class IndexDatabase : IDisposable
                     ? QueryParser.ShellWildcardToLike(term)
                     : QueryParser.PlainTermToLike(term);
 
-                // Filename wildcards match name only so D*.pdf cannot hit via a folder like \docs\
-                // Plain terms and path-shaped wildcards may also match path.
                 bool pathWildcard = isWildcard && (term.Contains('\\') || term.Contains('/'));
                 string nameExpr = options.MatchCase ? "name" : "LOWER(name)";
                 string pathExpr = options.MatchCase ? "path" : "LOWER(path)";
@@ -696,7 +805,7 @@ public sealed class IndexDatabase : IDisposable
                 cmd.Parameters.AddWithValue(pname, pattern);
             }
         }
-        } // end !regexMode term prefilter
+        }
 
         if (termClauses.Count > 0)
         {
@@ -727,16 +836,11 @@ public sealed class IndexDatabase : IDisposable
         if (where.Count == 0 && string.IsNullOrWhiteSpace(query.Raw))
             return results;
 
-        // Need at least drive/path/ext/term/size/date filter
         if (where.Count == 0)
             return results;
 
         sql.Append(" WHERE ").Append(string.Join(" AND ", where));
 
-        // Always stop at maxResults in the read loop.
-        // With a regex literal prefilter: LIMIT in SQL (cushion for in-memory rejects).
-        // Without a literal: no SQL LIMIT (may scan), but still break at maxResults —
-        // never an unbounded "collect everything" intent when a literal exists.
         if (!(regexMode && !regexPathOnly && regexLiteral is null))
         {
             int sqlLimit = regexMode && !regexPathOnly ? maxResults * 4 : maxResults;
@@ -755,7 +859,6 @@ public sealed class IndexDatabase : IDisposable
         while (reader.Read())
         {
             var entry = ReadEntry(reader);
-            // Refine with in-memory matcher (wildcards / case / whole-word / regex / path scope)
             if (query.Terms.Count > 0 || query.NotTerms.Count > 0 || query.Extensions.Count > 0
                 || query.UseRegex || !string.IsNullOrEmpty(query.PathScope)
                 || query.HasSizeFilter || query.HasDateFilter)
@@ -773,6 +876,30 @@ public sealed class IndexDatabase : IDisposable
         return results;
     }
 
+    internal static bool IsFtsSyntaxError(SqliteException ex)
+    {
+        // SQLITE_ERROR = 1. BUSY/IOERR/CORRUPT/NOTADB must reopen, not fall through as "bad FTS".
+        if (ex.SqliteErrorCode != 1)
+            return false;
+        var msg = ex.Message ?? "";
+        return msg.Contains("fts5", StringComparison.OrdinalIgnoreCase)
+               || msg.Contains("MATCH", StringComparison.OrdinalIgnoreCase)
+               || msg.Contains("syntax", StringComparison.OrdinalIgnoreCase)
+               || msg.Contains("unterminated", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsRecoverableConnectionError(Exception ex)
+    {
+        if (ex is ObjectDisposedException or InvalidOperationException)
+            return true;
+        if (ex is SqliteException sql)
+        {
+            // 5 BUSY, 6 LOCKED, 10 IOERR, 11 CORRUPT, 26 NOTADB
+            return sql.SqliteErrorCode is 5 or 6 or 10 or 11 or 26
+                   || sql.SqliteErrorCode == 1 && (sql.Message?.Contains("no such table", StringComparison.OrdinalIgnoreCase) ?? false);
+        }
+        return ex is IOException;
+    }
 
     /// <summary>Hide paths under any configured exclude prefix (search-time).</summary>
     private static void AppendExcludeFilter(
@@ -814,7 +941,6 @@ public sealed class IndexDatabase : IDisposable
         for (int i = 0; i < prefixes.Count; i++)
         {
             var pname = $"$drv{i}";
-            // Path prefix: C:\...  (also accept forward slash)
             parts.Add($"{alias}path LIKE {pname} ESCAPE '\\'");
             var prefix = prefixes[i];
             if (!prefix.EndsWith('\\') && !prefix.EndsWith('/'))
@@ -824,10 +950,6 @@ public sealed class IndexDatabase : IDisposable
         where.Add("(" + string.Join(" OR ", parts) + ")");
     }
 
-    /// <summary>
-    /// Restricts results to the directory scope (path prefix). Includes the directory itself
-    /// and all descendants. Case follows MatchCase.
-    /// </summary>
     private static void AppendPathScopeFilter(
         List<string> where,
         SqliteCommand cmd,
@@ -969,16 +1091,164 @@ public sealed class IndexDatabase : IDisposable
             }
             catch
             {
-                return; // Best-effort cleanup
+                return;
             }
         }
     }
 
+    private string WriteExistingConnectionString() =>
+        new SqliteConnectionStringBuilder(_writeConnectionString)
+        {
+            Mode = SqliteOpenMode.ReadWrite
+        }.ToString();
+
     private SqliteConnection Conn() =>
         _connection ?? throw new InvalidOperationException("Database not open.");
+
+    private long CountUnlocked()
+    {
+        using var lease = AcquireRead();
+        using var cmd = lease.Connection.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM files;";
+        return (long)(cmd.ExecuteScalar() ?? 0L);
+    }
+
+    private bool ProbeWriterHealthy()
+    {
+        try
+        {
+            lock (_writeLock)
+            {
+                if (_connection is null)
+                    return false;
+                using var cmd = _connection.CreateCommand();
+                cmd.CommandText = "SELECT 1;";
+                _ = cmd.ExecuteScalar();
+                return true;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void DisposeOpenReaders()
+    {
+        List<SqliteConnection> snapshot;
+        lock (_readerGate)
+        {
+            snapshot = _openReaders.ToList();
+            _openReaders.Clear();
+        }
+
+        foreach (var conn in snapshot)
+        {
+            try { conn.Close(); } catch { }
+            try { conn.Dispose(); } catch { }
+        }
+    }
+
+    private void BlockReadsAndDrain()
+    {
+        Interlocked.Exchange(ref _readsBlocked, 1);
+        _readsAllowed.Reset();
+        const int timeoutMs = 30_000;
+        var waited = 0;
+        while (Volatile.Read(ref _activeReaders) > 0 && waited < timeoutMs)
+        {
+            Thread.Sleep(20);
+            waited += 20;
+        }
+        if (Volatile.Read(ref _activeReaders) > 0)
+        {
+            ErrorLog.AppendNote(
+                "IndexDbClose",
+                $"Timed out after {timeoutMs}ms waiting for {_activeReaders} active reader(s) before close.",
+                DatabasePath);
+        }
+    }
+
+    private void UnblockReads()
+    {
+        Interlocked.Exchange(ref _readsBlocked, 0);
+        _readsAllowed.Set();
+    }
+
+    private ReadLease AcquireRead()
+    {
+        if (!_readsAllowed.Wait(TimeSpan.FromSeconds(60)))
+            throw new InvalidOperationException("Timed out waiting for index database reopen.");
+
+        Interlocked.Increment(ref _activeReaders);
+        try
+        {
+            if (Volatile.Read(ref _readsBlocked) != 0)
+                throw new InvalidOperationException("Database not open.");
+
+            if (_connection is null || !File.Exists(DatabasePath))
+                throw new InvalidOperationException("Database not open.");
+
+            var conn = new SqliteConnection(_readConnectionString);
+            conn.Open();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "PRAGMA busy_timeout=5000; PRAGMA query_only=ON;";
+                cmd.ExecuteNonQuery();
+            }
+
+            lock (_readerGate)
+                _openReaders.Add(conn);
+
+            return new ReadLease(this, conn);
+        }
+        catch
+        {
+            Interlocked.Decrement(ref _activeReaders);
+            throw;
+        }
+    }
+
+    private void ReleaseRead(SqliteConnection connection)
+    {
+        lock (_readerGate)
+            _openReaders.Remove(connection);
+        try { connection.Close(); } catch { }
+        try { connection.Dispose(); } catch { }
+        Interlocked.Decrement(ref _activeReaders);
+    }
+
+    private T WithReadRetry<T>(Func<T> action)
+    {
+        try
+        {
+            return action();
+        }
+        catch (Exception ex) when (IsRecoverableConnectionError(ex))
+        {
+            ErrorLog.AppendFailure("IndexDbReadRetry", ex, failedPath: DatabasePath, liveDbPath: DatabasePath);
+            try { Reopen(); } catch { }
+            return action();
+        }
+    }
 
     public void Dispose()
     {
         Close();
+        _readsAllowed.Dispose();
+    }
+
+    private readonly struct ReadLease : IDisposable
+    {
+        private readonly IndexDatabase _db;
+        public SqliteConnection Connection { get; }
+
+        public ReadLease(IndexDatabase db, SqliteConnection connection)
+        {
+            _db = db;
+            Connection = connection;
+        }
+
+        public void Dispose() => _db.ReleaseRead(Connection);
     }
 }
