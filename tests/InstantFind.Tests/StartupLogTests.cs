@@ -37,20 +37,22 @@ public class UnhandledErrorLogTests
     {
         var path = ErrorLog.LogPath;
         var before = File.Exists(path) ? new FileInfo(path).Length : 0L;
+        var marker = "UnitTest.Unhandled." + Guid.NewGuid().ToString("N");
+        var boom = "startup boom " + Guid.NewGuid().ToString("N");
         try
         {
-            throw new InvalidOperationException("startup boom");
+            throw new InvalidOperationException(boom);
         }
         catch (Exception ex)
         {
-            ErrorLog.AppendUnhandled("UnitTest.Unhandled", ex, isTerminating: true);
+            ErrorLog.AppendUnhandled(marker, ex, isTerminating: true);
         }
 
         Assert.True(File.Exists(path));
         var text = File.ReadAllText(path);
         Assert.Contains("UNHANDLED", text);
-        Assert.Contains("UnitTest.Unhandled", text);
-        Assert.Contains("startup boom", text);
+        Assert.Contains(marker, text);
+        Assert.Contains(boom, text);
         Assert.Contains("InvalidOperationException", text);
         Assert.Contains("IsTerminating: True", text);
         Assert.True(new FileInfo(path).Length > before);

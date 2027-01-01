@@ -18,9 +18,10 @@ public class ErrorLogTests
     {
         var path = ErrorLog.LogPath;
         var before = File.Exists(path) ? new FileInfo(path).Length : 0L;
+        var marker = "UnitTest-" + Guid.NewGuid().ToString("N");
         var ex = new IOException("The process cannot access the file because it is being used by another process.");
         ErrorLog.AppendFailure(
-            "UnitTest",
+            marker,
             ex,
             failedPath: @"C:\Users\Test\AppData\Roaming\InstantFind\index.db",
             liveDbPath: @"C:\Users\Test\AppData\Roaming\InstantFind\index.db",
@@ -29,7 +30,7 @@ public class ErrorLogTests
             extra: "test");
         Assert.True(File.Exists(path));
         var text = File.ReadAllText(path);
-        Assert.Contains("UnitTest", text);
+        Assert.Contains(marker, text);
         Assert.Contains("being used by another process", text);
         Assert.Contains("index.db", text);
         Assert.True(new FileInfo(path).Length > before);

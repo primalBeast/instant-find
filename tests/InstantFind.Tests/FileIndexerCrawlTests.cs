@@ -212,18 +212,19 @@ public class FileIndexerCrawlTests
         var pathToken = "skip-path-" + Guid.NewGuid().ToString("N");
         var boom = "skip-boom-" + Guid.NewGuid().ToString("N");
         var log = new CrawlSkipLog();
-        var logBefore = ReadLog();
         for (var i = 0; i < 250; i++)
             log.Record(pathToken, "cap-probe", new IOException(boom));
         log.WriteSummary(pathToken);
 
         Assert.Equal(250, log.Total);
-        var added = ReadLog().Substring(logBefore.Length);
-        Assert.Equal(CrawlSkipLog.DetailCap, CountOf(added, boom));
-        Assert.Contains("Further crawl skips omitted after 200", added);
-        Assert.Contains("Summary: 250 crawl skip(s)", added);
+        // Count unique tokens in the whole log. A Substring from the pre-write length
+        // drops lines when other tests append to the same InstantFind-error.log in parallel.
+        var text = ReadLog();
+        Assert.Equal(CrawlSkipLog.DetailCap, CountOf(text, boom));
+        Assert.Contains("Further crawl skips omitted after 200", text);
+        Assert.Contains("Summary: 250 crawl skip(s)", text);
         // 200 detail lines + the omission line + the summary line.
-        Assert.Equal(CrawlSkipLog.DetailCap + 2, CountOf(added, pathToken));
+        Assert.Equal(CrawlSkipLog.DetailCap + 2, CountOf(text, pathToken));
     }
 
     [Fact]
@@ -371,6 +372,21 @@ public class FileIndexerCrawlTests
     private static string ReadLog()
     {
         var path = ErrorLog.LogPath;
+        for (var attempt = 1; attempt <= 8; attempt++)
+        {
+            try
+            {
+                if (!File.Exists(path))
+                    return "";
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var reader = new StreamReader(stream);
+                return reader.ReadToEnd();
+            }
+            catch (IOException) when (attempt < 8)
+            {
+                Thread.Sleep(20 * attempt);
+            }
+        }
         return File.Exists(path) ? File.ReadAllText(path) : "";
     }
 

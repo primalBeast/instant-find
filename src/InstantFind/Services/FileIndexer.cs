@@ -19,13 +19,21 @@ public sealed class FileIndexer
 {
     private readonly IndexDatabase _db;
     private readonly AppSettings _settings;
+    private readonly PathExistenceProbe _probe;
     private CancellationTokenSource? _cts;
     private CrawlSkipLog _skips = new();
+    private int _rebuildWriteFailed;
+    private int _rebuildRootUnreachable;
+    private int _subtreeCrawlCount;
 
-    public FileIndexer(IndexDatabase db, AppSettings settings)
+    /// <summary>How many times <see cref="IndexDirectorySubtree"/> started a crawl.</summary>
+    internal int SubtreeCrawlCount => Volatile.Read(ref _subtreeCrawlCount);
+
+    public FileIndexer(IndexDatabase db, AppSettings settings, PathExistenceProbe? probe = null)
     {
         _db = db;
         _settings = settings;
+        _probe = probe ?? PathExistenceProbe.Default;
     }
 
     public bool IsRunning { get; private set; }
@@ -96,6 +104,8 @@ public sealed class FileIndexer
         IndexDatabase.DiscardStaleRebuildArtifacts(livePath);
         IndexDatabase? rebuildDb = null;
         var swapSucceeded = false;
+        Interlocked.Exchange(ref _rebuildWriteFailed, 0);
+        Interlocked.Exchange(ref _rebuildRootUnreachable, 0);
 
         try
         {
@@ -120,11 +130,22 @@ public sealed class FileIndexer
             foreach (var n in ExcludePaths.PathPrefixControlledNames)
                 exclude.Remove(n);
             var excludePrefixes = ExcludePaths.ResolveActivePrefixes(_settings);
-            var roots = _settings.IndexedRoots
-                .Where(Directory.Exists)
+            var configuredRoots = _settings.IndexedRoots
                 .Where(r => !DriveHelpers.IsRemoteRoot(r))
                 .Where(r => DriveHelpers.IsRootEnabled(r, _settings.EnabledDrives ?? new List<string>()))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            foreach (var configured in configuredRoots)
+            {
+                if (!_probe.IsRootReady(configured) && _probe.Probe(configured) != PathProbeResult.Exists)
+                {
+                    Interlocked.Exchange(ref _rebuildRootUnreachable, 1);
+                    ErrorLog.AppendNote("RebuildRootUnreachable", "Indexed root was not ready at crawl start.", configured);
+                }
+            }
+
+            var roots = configuredRoots
+                .Where(r => _probe.Probe(r) == PathProbeResult.Exists || Directory.Exists(r))
                 .ToList();
 
             var pending = new ConcurrentQueue<string>();
@@ -245,6 +266,9 @@ public sealed class FileIndexer
                 SkippedLocked = finalSkipped,
                 SkippedFolders = finalFolders
             });
+            long rebuildCount = 0;
+            try { rebuildCount = rebuildDb.Count(); } catch { rebuildCount = finalCount; }
+
             rebuildDb.Close();
             rebuildDb.Dispose();
             rebuildDb = null;
@@ -256,6 +280,34 @@ public sealed class FileIndexer
                     $"Rebuild soft-skipped {finalSkipped} locked/inaccessible content entries.",
                     path: livePath,
                     skippedLocked: finalSkipped);
+            }
+
+            long oldCount = 0;
+            try { oldCount = _db.Count(); } catch { }
+            var refuse = IndexSwapGuard.ShouldRefuseSwap(
+                oldCount,
+                rebuildCount,
+                Volatile.Read(ref _rebuildRootUnreachable) != 0,
+                Volatile.Read(ref _rebuildWriteFailed) != 0);
+            if (refuse)
+            {
+                var reason = IndexSwapGuard.RefuseReason(
+                    oldCount,
+                    rebuildCount,
+                    Volatile.Read(ref _rebuildRootUnreachable) != 0,
+                    Volatile.Read(ref _rebuildWriteFailed) != 0);
+                ErrorLog.AppendNote("IndexDbSwapRefused", reason, livePath);
+                IndexDatabase.DiscardStaleRebuildArtifacts(livePath);
+                progress?.Report(new IndexProgress
+                {
+                    FilesIndexed = finalCount,
+                    DirectoriesScanned = Interlocked.Read(ref dirsScanned),
+                    SkippedLocked = finalSkipped,
+                    SkippedFolders = finalFolders,
+                    IsComplete = true,
+                    Error = reason + $" Details in {ErrorLog.FileName} next to InstantFind.exe."
+                });
+                return;
             }
 
             // pause watchers (MainViewModel) → close live DB → swap (+ WAL/SHM) → reopen → resume
@@ -369,7 +421,7 @@ public sealed class FileIndexer
             or FileNotFoundException
             or PathTooLongException;
 
-    private static void SoftUpsertBatch(
+    private void SoftUpsertBatch(
         IndexDatabase targetDb,
         List<FileEntry> batch,
         IndexTotals totals,
@@ -387,6 +439,8 @@ public sealed class FileIndexer
         }
         catch (Exception ex) when (IsSkippableContentException(ex) || ex is Microsoft.Data.Sqlite.SqliteException)
         {
+            if (ex is Microsoft.Data.Sqlite.SqliteException)
+                Interlocked.Exchange(ref _rebuildWriteFailed, 1);
             // One bad row must not drop the rest of the batch. Fatal errors (anything other than
             // a content/SQLite failure) still propagate so a broken DB is not swapped in empty.
             skips.Record(
@@ -407,6 +461,8 @@ public sealed class FileIndexer
                 }
                 catch (Exception rowEx) when (IsSkippableContentException(rowEx) || rowEx is Microsoft.Data.Sqlite.SqliteException)
                 {
+                    if (rowEx is Microsoft.Data.Sqlite.SqliteException)
+                        Interlocked.Exchange(ref _rebuildWriteFailed, 1);
                     Interlocked.Increment(ref totals.SkippedLocked);
                     skips.Record(entry.Path, "upsert-row", rowEx);
                 }
@@ -441,6 +497,14 @@ public sealed class FileIndexer
         {
             Interlocked.Increment(ref totals.SkippedLocked);
             _skips.Record(dir, "directory-open", ex, folder: true);
+            if (_settings.IndexedRoots.Any(r =>
+                    string.Equals(
+                        r.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                        dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                        StringComparison.OrdinalIgnoreCase)))
+            {
+                Interlocked.Exchange(ref _rebuildRootUnreachable, 1);
+            }
             return;
         }
 
@@ -713,15 +777,15 @@ public sealed class FileIndexer
                     if (NoisyPathHeuristics.IsNoisy(path))
                         continue;
 
+                    var probed = _probe.Probe(path);
+                    if (probed != PathProbeResult.Exists)
+                        continue;
+
                     if (Directory.Exists(path))
                     {
-                        var trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                        var name = Path.GetFileName(trimmed);
-                        if (string.IsNullOrEmpty(name)) name = path;
-                        var fe = TryCreateEntry(path, name, isDirectory: true);
-                        if (fe is not null) batch.Add(fe);
+                        IndexDirectorySubtree(path);
                     }
-                    else if (File.Exists(path))
+                    else
                     {
                         var name = Path.GetFileName(path);
                         var fe = TryCreateEntry(path, name, isDirectory: false);
@@ -740,6 +804,69 @@ public sealed class FileIndexer
         catch
         {
             // ignore batch failures
+        }
+    }
+
+    /// <summary>
+    /// Index a directory and its entire subtree with the CrawlListing enumerator (metadata only).
+    /// Used for watcher create/rename, overflow recovery, and resume catch-up.
+    /// </summary>
+    public void IndexDirectorySubtree(string prefix)
+    {
+        if (string.IsNullOrWhiteSpace(prefix))
+            return;
+        if (_probe.Probe(prefix) != PathProbeResult.Exists && !Directory.Exists(prefix))
+            return;
+
+        Interlocked.Increment(ref _subtreeCrawlCount);
+
+        var exclude = new HashSet<string>(
+            _settings.ExcludedDirectoryNames ?? new List<string>(),
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var n in ExcludePaths.PathPrefixControlledNames)
+            exclude.Remove(n);
+        var excludePrefixes = ExcludePaths.ResolveActivePrefixes(_settings);
+        var trimmed = prefix.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var pending = new ConcurrentQueue<string>();
+        pending.Enqueue(trimmed);
+        var localBatch = new List<FileEntry>(256);
+        var totals = new IndexTotals();
+        var ct = CancellationToken.None;
+
+        try
+        {
+            var selfName = Path.GetFileName(trimmed);
+            if (string.IsNullOrEmpty(selfName)) selfName = trimmed;
+            var self = TryCreateEntry(trimmed, selfName, isDirectory: true);
+            if (self is not null)
+                _db.UpsertBatch(new[] { self });
+
+            while (pending.TryDequeue(out var dir))
+            {
+                EnumerateDirectory(
+                    dir,
+                    exclude,
+                    excludePrefixes,
+                    pending,
+                    localBatch,
+                    totals,
+                    progress: null,
+                    ct,
+                    _db);
+
+                if (localBatch.Count >= 200)
+                {
+                    SoftUpsertBatch(_db, localBatch, totals, ct, _skips);
+                    localBatch.Clear();
+                }
+            }
+
+            if (localBatch.Count > 0)
+                SoftUpsertBatch(_db, localBatch, totals, ct, _skips);
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.AppendFailure("IndexDirectorySubtree", ex, failedPath: prefix);
         }
     }
 }
