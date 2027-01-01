@@ -173,6 +173,52 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Restore, show, and focus search after a second launch asked this copy to come forward.</summary>
+    public void BringToForeground()
+    {
+        try
+        {
+            if (WindowState == WindowState.Minimized)
+            {
+                try { SystemCommands.RestoreWindow(this); }
+                catch { WindowState = WindowState.Normal; }
+            }
+
+            Show();
+            var wasTopmost = Topmost;
+            Topmost = true;
+            Activate();
+            Topmost = wasTopmost;
+
+            if (IsLoaded)
+                FocusSearchBox();
+            else
+                Loaded += OnLoadedFocusSearch;
+
+            StartupLog.Append("MainWindow.BringToForeground", $"state={WindowState}");
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.AppendFailure("MainWindow.BringToForeground", ex);
+        }
+    }
+
+    private void OnLoadedFocusSearch(object sender, RoutedEventArgs e)
+    {
+        Loaded -= OnLoadedFocusSearch;
+        FocusSearchBox();
+    }
+
+    private void FocusSearchBox()
+    {
+        SearchBox.Focus();
+        SearchBox.SelectAll();
+        // Focus often moves the caret after SelectAll returns. Select again once input settles.
+        SearchBox.Dispatcher.BeginInvoke(
+            System.Windows.Threading.DispatcherPriority.Input,
+            new Action(() => SearchBox.SelectAll()));
+    }
+
     private void Vm_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(MainViewModel.ShowExtensionColumn)

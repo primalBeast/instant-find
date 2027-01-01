@@ -16,6 +16,7 @@ public class MainWindowSmokeTests
         var t = typeof(InstantFind.MainWindow);
         Assert.True(typeof(Window).IsAssignableFrom(t));
         Assert.NotNull(t.GetProperty("AppVersion", BindingFlags.Instance | BindingFlags.Public));
+        Assert.NotNull(t.GetMethod("BringToForeground", BindingFlags.Instance | BindingFlags.Public, Type.EmptyTypes));
         Assert.NotNull(t.GetConstructor(Type.EmptyTypes));
     }
 }
