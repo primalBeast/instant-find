@@ -198,29 +198,3 @@ public static class ErrorLog
         catch { }
     }
 }
-
-/// <summary>Named mutex for second-instance detection (not a hard single-instance lock).</summary>
-public static class SingleInstance
-{
-    public const string MutexName = @"Local\InstantFind.SingleInstance";
-
-    private static Mutex? _held;
-
-    /// <summary>True when another process already owned the mutex at our startup.</summary>
-    public static bool OtherInstanceObservedAtStartup { get; private set; }
-
-    /// <summary>Acquire (or observe) the process mutex; keep it for the process lifetime.</summary>
-    public static void TryRegister()
-    {
-        try
-        {
-            _held = new Mutex(initiallyOwned: true, MutexName, out bool createdNew);
-            OtherInstanceObservedAtStartup = !createdNew;
-            GC.KeepAlive(_held);
-        }
-        catch
-        {
-            // ignore
-        }
-    }
-}
