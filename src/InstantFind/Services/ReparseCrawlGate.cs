@@ -7,21 +7,23 @@ namespace InstantFind.Services;
 
 /// <summary>
 /// Decides whether the indexer may enter a directory that has
-/// <see cref="FileAttributes.ReparsePoint"/>. Junctions / mount points are
-/// skipped to avoid cycles; OneDrive / Cloud Files directories are entered so
-/// placeholder names can be indexed from directory-listing metadata only
-/// (never open / hydrate / download content).
+/// <see cref="FileAttributes.ReparsePoint"/>. The reparse tag is read first.
+/// Junctions (<c>IO_REPARSE_TAG_MOUNT_POINT</c>) and symlinks
+/// (<c>IO_REPARSE_TAG_SYMLINK</c>) are always skipped, including under
+/// OneDrive-named paths. Only Cloud Files placeholders
+/// (<c>IO_REPARSE_TAG_CLOUD</c> … <c>CLOUD_F</c>) are entered, and only from
+/// directory-listing metadata (never open / hydrate / download content).
 /// </summary>
 public static class ReparseCrawlGate
 {
-    // winnt.h — Cloud Files family (IO_REPARSE_TAG_CLOUD … CLOUD_F)
+    // winnt.h
+    public const uint IoReparseTagMountPoint = 0xA0000003;
+    public const uint IoReparseTagSymlink = 0xA000000C;
+
+    // Cloud Files family (IO_REPARSE_TAG_CLOUD … CLOUD_F).
     // Clears the Cloud Files flags nibble (bits 12–15); matches CLOUD…CLOUD_F.
     private const uint IoReparseTagCloudMask = 0xFFFF0FFF;
     private const uint IoReparseTagCloudBase = 0x9000001A;
-
-    // Win32 FILE_ATTRIBUTE_* — not always present on net*-windows reference assemblies
-    private const FileAttributes AttrRecallOnDataAccess = (FileAttributes)0x00400000;
-    private const FileAttributes AttrRecallOnOpen = (FileAttributes)0x00040000;
 
     private const uint FileReadAttributes = 0x0080;
     private const uint FileFlagBackupSemantics = 0x02000000;
@@ -30,31 +32,47 @@ public static class ReparseCrawlGate
     private const int ReparseDataBufferBytes = 16 * 1024;
 
     /// <summary>
-    /// True when a directory reparse point should be crawled (OneDrive / Cloud Files).
-    /// False → skip (junctions, mount points, other reparse dirs).
+    /// True when a directory reparse point should be crawled.
+    /// Reads the reparse tag first (metadata open only, <c>OPEN_REPARSE_POINT</c>).
+    /// False → skip (junctions, symlinks, unreadable tags, other reparse dirs).
     /// </summary>
     public static bool ShouldEnterDirectoryReparsePoint(string entryPath, FileAttributes attrs)
+    {
+        uint? tag = null;
+        if ((attrs & FileAttributes.Directory) != 0
+            && (attrs & FileAttributes.ReparsePoint) != 0
+            && OperatingSystem.IsWindows()
+            && TryGetReparseTag(entryPath, out var read))
+        {
+            tag = read;
+        }
+
+        return ShouldEnterReparseDirectory(attrs, tag);
+    }
+
+    /// <summary>
+    /// Pure gate decision, with no filesystem access.
+    /// Non-reparse directories are entered. Reparse directories are entered only
+    /// when <paramref name="reparseTag"/> is in the Cloud Files family
+    /// (<c>IO_REPARSE_TAG_CLOUD</c> through <c>CLOUD_F</c>). Junctions and
+    /// symlinks are skipped even when recall attributes are set. A null tag
+    /// (not read) does not enter — the path name is not a shortcut.
+    /// </summary>
+    public static bool ShouldEnterReparseDirectory(FileAttributes attrs, uint? reparseTag)
     {
         if ((attrs & FileAttributes.Directory) == 0)
             return false;
         if ((attrs & FileAttributes.ReparsePoint) == 0)
-            return true; // not a reparse dir
-
-        // Cloud Files placeholders advertise RecallOnDataAccess (and sometimes RecallOnOpen).
-        if ((attrs & AttrRecallOnDataAccess) != 0)
-            return true;
-        if ((attrs & AttrRecallOnOpen) != 0)
             return true;
 
-        // Path naming: OneDrive, OneDrive - Contoso, etc. (profile sync root under C:).
-        if (IsOneDriveNamedPath(entryPath))
-            return true;
+        if (reparseTag is null)
+            return false;
 
-        // Reparse tag family IO_REPARSE_TAG_CLOUD* — metadata open only (OPEN_REPARSE_POINT).
-        if (OperatingSystem.IsWindows() && TryGetReparseTag(entryPath, out var tag) && IsCloudFilesReparseTag(tag))
-            return true;
+        uint tag = reparseTag.Value;
+        if (tag == IoReparseTagMountPoint || tag == IoReparseTagSymlink)
+            return false;
 
-        return false;
+        return IsCloudFilesReparseTag(tag);
     }
 
     /// <summary>

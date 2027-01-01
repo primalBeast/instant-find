@@ -24,6 +24,10 @@ public class DriveHelpersTests
     [InlineData("Google Drive File Stream", true)]
     [InlineData("OneDrive", true)]
     [InlineData("Dropbox", true)]
+    [InlineData("iCloud", true)]
+    [InlineData("My OneDrive", true)]
+    [InlineData("Inbox", false)]
+    [InlineData("Inbox Backup", false)]
     [InlineData("My Passport", false)]
     [InlineData("Windows", false)]
     [InlineData("", false)]
@@ -121,5 +125,19 @@ public class DriveHelpersTests
     public void IsRootEnabled_rejects_unc_even_if_listed()
     {
         Assert.False(DriveHelpers.IsRootEnabled(@"\\server\share", new[] { "C:", "G:" }));
+    }
+
+    [Theory]
+    [InlineData(DriveType.NoRootDirectory, false, false)]
+    [InlineData(DriveType.Unknown, false, false)]
+    [InlineData(DriveType.Fixed, false, false)]
+    [InlineData(DriveType.Removable, false, false)]
+    [InlineData(DriveType.Network, false, true)]
+    [InlineData(DriveType.CDRom, false, true)]
+    [InlineData(DriveType.Ram, false, true)]
+    [InlineData(DriveType.Fixed, true, true)]
+    public void ShouldDropSavedDrive_keeps_drives_that_are_not_present(DriveType type, bool cloud, bool drop)
+    {
+        Assert.Equal(drop, DriveHelpers.ShouldDropSavedDrive(type, cloud));
     }
 }

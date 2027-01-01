@@ -25,10 +25,16 @@ public sealed class SettingsService
     public string DatabasePath { get; }
 
     public SettingsService()
-    {
-        AppDataDirectory = Path.Combine(
+        : this(Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "InstantFind");
+            "InstantFind"))
+    {
+    }
+
+    /// <summary>Store settings under <paramref name="appDataDirectory"/> (tests and tooling).</summary>
+    public SettingsService(string appDataDirectory)
+    {
+        AppDataDirectory = appDataDirectory;
         Directory.CreateDirectory(AppDataDirectory);
         SettingsPath = Path.Combine(AppDataDirectory, "settings.json");
         DatabasePath = Path.Combine(AppDataDirectory, "index.db");
@@ -36,31 +42,40 @@ public sealed class SettingsService
 
     public AppSettings Load()
     {
-        try
+        if (File.Exists(SettingsPath))
         {
-            if (File.Exists(SettingsPath))
+            try
             {
-                var json = File.ReadAllText(SettingsPath);
-                var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
+                var settings = ReadSettings(SettingsPath);
                 if (settings is not null)
+                    return FinishLoad(settings, persistNormalization: true);
+
+                LogUnreadable(null, "Settings file deserialized to null; not resetting to defaults.");
+            }
+            catch (Exception ex)
+            {
+                LogUnreadable(ex, "Settings file is unreadable; not resetting to defaults.");
+            }
+
+            var backupPath = SettingsPath + ".bak";
+            if (File.Exists(backupPath))
+            {
+                try
                 {
-                    var rootsBefore = settings.IndexedRoots?.Count ?? -1;
-                    var drivesBefore = settings.EnabledDrives?.Count ?? -1;
-                    EnsureDefaults(settings);
-                    // Persist pruned Network/UNC roots so chips and rebuild stay local
-                    var rootsAfter = settings.IndexedRoots?.Count ?? 0;
-                    var drivesAfter = settings.EnabledDrives?.Count ?? 0;
-                    if (rootsAfter != rootsBefore || drivesAfter != drivesBefore)
-                    {
-                        Save(settings);
-                    }
-                    return settings;
+                    var restored = ReadSettings(backupPath);
+                    if (restored is not null)
+                        return FinishLoad(restored, persistNormalization: false);
+
+                    LogUnreadable(null, "Settings backup deserialized to null; not resetting to defaults.");
+                }
+                catch (Exception ex)
+                {
+                    LogUnreadable(ex, "Settings backup is unreadable; not resetting to defaults.");
                 }
             }
-        }
-        catch
-        {
-            // Corrupt settings — fall back to defaults
+
+            // In-memory defaults only. Do not overwrite the broken file.
+            return CreateDefaults();
         }
 
         var defaults = CreateDefaults();
@@ -72,7 +87,55 @@ public sealed class SettingsService
     {
         Directory.CreateDirectory(AppDataDirectory);
         var json = JsonSerializer.Serialize(settings, JsonOptions);
-        File.WriteAllText(SettingsPath, json);
+        var tempPath = SettingsPath + ".tmp";
+        var backupPath = SettingsPath + ".bak";
+        File.WriteAllText(tempPath, json);
+        if (File.Exists(SettingsPath))
+            ReplaceSettingsFile(tempPath, SettingsPath, backupPath);
+        else
+            File.Move(tempPath, SettingsPath);
+    }
+
+    private static AppSettings? ReadSettings(string path)
+    {
+        var json = File.ReadAllText(path);
+        return JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
+    }
+
+    private AppSettings FinishLoad(AppSettings settings, bool persistNormalization)
+    {
+        var rootsBefore = settings.IndexedRoots?.Count ?? -1;
+        var drivesBefore = settings.EnabledDrives?.Count ?? -1;
+        EnsureDefaults(settings);
+        // Persist pruned Network/UNC roots so chips and rebuild stay local.
+        // Never persist over a file that failed to parse (backup / in-memory path).
+        var rootsAfter = settings.IndexedRoots?.Count ?? 0;
+        var drivesAfter = settings.EnabledDrives?.Count ?? 0;
+        if (persistNormalization && (rootsAfter != rootsBefore || drivesAfter != drivesBefore))
+            Save(settings);
+        return settings;
+    }
+
+    private void LogUnreadable(Exception? ex, string detail)
+    {
+        if (ex is null)
+            ErrorLog.AppendNote("SettingsLoad", detail, SettingsPath);
+        else
+            ErrorLog.AppendFailure("SettingsLoad", ex, failedPath: SettingsPath, extra: detail);
+    }
+
+    /// <summary>Replace <paramref name="destination"/> with <paramref name="source"/>, keeping the previous file as <paramref name="backup"/>.</summary>
+    private static void ReplaceSettingsFile(string source, string destination, string backup)
+    {
+        try
+        {
+            File.Replace(source, destination, backup, ignoreMetadataErrors: true);
+        }
+        catch (PlatformNotSupportedException)
+        {
+            File.Copy(destination, backup, overwrite: true);
+            File.Move(source, destination, overwrite: true);
+        }
     }
 
     private static AppSettings CreateDefaults()
@@ -303,18 +366,56 @@ public static class DriveHelpers
         }
     }
 
-    /// <summary>Public for tests — volume label heuristic.</summary>
+    /// <summary>Public for tests — volume label heuristic (whole words, case-insensitive).</summary>
     public static bool LooksLikeCloudVolumeLabel(string? label)
     {
         if (string.IsNullOrWhiteSpace(label)) return false;
         var lower = label.Trim().ToLowerInvariant();
         foreach (var token in CloudVolumeLabelTokens)
         {
-            if (lower.Contains(token, StringComparison.Ordinal))
+            if (ContainsWholePhrase(lower, token))
                 return true;
         }
         return false;
     }
+
+    /// <summary>
+    /// True when a saved root or drive letter should be removed on load.
+    /// A drive that is simply not present (<see cref="DriveType.NoRootDirectory"/> /
+    /// <see cref="DriveType.Unknown"/>) is kept so a briefly missing letter is not dropped.
+    /// </summary>
+    public static bool ShouldDropSavedDrive(DriveType type, bool isCloudVolume)
+    {
+        if (type is DriveType.NoRootDirectory or DriveType.Unknown)
+            return false;
+        if (type == DriveType.Network)
+            return true;
+        if (!IsIndexableDriveType(type))
+            return true;
+        if (isCloudVolume)
+            return true;
+        return false;
+    }
+
+    private static bool ContainsWholePhrase(string haystack, string token)
+    {
+        int start = 0;
+        while (start <= haystack.Length - token.Length)
+        {
+            int idx = haystack.IndexOf(token, start, StringComparison.Ordinal);
+            if (idx < 0)
+                return false;
+            bool leftOk = idx == 0 || !IsLabelWordChar(haystack[idx - 1]);
+            int end = idx + token.Length;
+            bool rightOk = end >= haystack.Length || !IsLabelWordChar(haystack[end]);
+            if (leftOk && rightOk)
+                return true;
+            start = idx + 1;
+        }
+        return false;
+    }
+
+    private static bool IsLabelWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
 
     /// <summary>Google Drive for desktop / File Stream root markers.</summary>
     public static bool HasGoogleDriveRootMarkers(string root)
@@ -407,10 +508,15 @@ public static class DriveHelpers
             if (string.IsNullOrEmpty(root)) return false;
             if (IsUncPath(root)) return true;
             var di = new DriveInfo(root);
-            if (di.DriveType == DriveType.Network) return true;
-            if (!IsIndexableDriveType(di.DriveType)) return true;
-            if (IsCloudVolume(di)) return true;
-            return false;
+            var cloud = false;
+            // Missing letters report NoRootDirectory / Unknown. Do not touch the
+            // volume label — and do not treat "not present" as remote.
+            if (di.DriveType is not (DriveType.NoRootDirectory or DriveType.Unknown))
+            {
+                try { cloud = IsCloudVolume(di); }
+                catch { cloud = false; }
+            }
+            return ShouldDropSavedDrive(di.DriveType, cloud);
         }
         catch
         {

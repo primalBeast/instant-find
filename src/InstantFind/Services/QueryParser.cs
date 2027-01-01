@@ -527,11 +527,15 @@ public static class QueryParser
 
     /// <summary>
     /// Longest contiguous alphanumeric run in a regex/glob pattern for SQL LIKE prefilter.
-    /// Returns null when no alphanumeric run exists.
+    /// Returns null when no alphanumeric run exists, or when the pattern contains
+    /// <c>|</c> — one alternative's literal must not hide matches of the others.
     /// </summary>
     public static string? TryExtractLongestLiteral(string? pattern)
     {
         if (string.IsNullOrEmpty(pattern))
+            return null;
+
+        if (pattern.IndexOf('|') >= 0)
             return null;
 
         string? best = null;
@@ -829,9 +833,18 @@ public static class QueryParser
     }
 
     /// <summary>
-    /// Builds an FTS5 MATCH expression for plain (non-wildcard) substring terms only.
-    /// Returns null when the query has wildcards, regex, FTS-splitting punctuation
-    /// (e.g. '_' / '-'), or no usable terms — callers should use LIKE instead.
+    /// Minimum plain-term length for the FTS5 trigram index (<c>tokenize='trigram'</c>).
+    /// Shorter terms cannot be queried as trigrams and use a LIKE/instr scan instead.
+    /// </summary>
+    public const int FtsTrigramMinTermLength = 3;
+
+    /// <summary>
+    /// Builds an FTS5 trigram MATCH expression for plain substring terms.
+    /// The expression is a quoted phrase per term (no prefix <c>*</c>) so
+    /// <c>report</c> matches inside <c>AnnualReport</c>. Returns null when the
+    /// query has wildcards, regex, FTS-splitting punctuation (e.g. '_' / '-'),
+    /// a term shorter than <see cref="FtsTrigramMinTermLength"/>, or no usable
+    /// terms — callers should use LIKE instead.
     /// Match Case / Whole Word / Regex must leave FTS (caller responsibility).
     /// </summary>
     public static string? BuildFtsMatch(ParsedQuery query)
@@ -856,7 +869,11 @@ public static class QueryParser
             if (TermHasFtsTokenSeparators(term))
                 return null;
 
-            parts.Add(EscapeFtsToken(term) + "*");
+            // Trigram queries shorter than 3 characters match nothing. LIKE preserves them.
+            if (term.Length < FtsTrigramMinTermLength)
+                return null;
+
+            parts.Add(EscapeFtsToken(term));
         }
 
         if (parts.Count == 0)

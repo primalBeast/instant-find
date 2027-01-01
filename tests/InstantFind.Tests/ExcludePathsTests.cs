@@ -1,3 +1,4 @@
+using System.IO;
 using Xunit;
 using InstantFind.Models;
 using InstantFind.Services;
@@ -92,5 +93,53 @@ public class ExcludePathsTests
         Assert.DoesNotContain("Windows", settings.ExcludedDirectoryNames, StringComparer.OrdinalIgnoreCase);
         Assert.DoesNotContain("$Recycle.Bin", settings.ExcludedDirectoryNames, StringComparer.OrdinalIgnoreCase);
         Assert.Contains("node_modules", settings.ExcludedDirectoryNames);
+    }
+
+    [Theory]
+    [InlineData(@"C:\repo\src\Program.cs", false)]
+    [InlineData(@"C:\repo\node_modules", true)]
+    [InlineData(@"C:\repo\node_modules\pkg\index.js", true)]
+    [InlineData(@"C:\repo\.git\HEAD", true)]
+    [InlineData(@"C:\repo\.svn\pristine", true)]
+    [InlineData(@"C:\repo\Node_Modules\a.js", true)]
+    [InlineData(@"D:\Windows\notepad.exe", false)]
+    public void IsExcludedByCrawlRules_matches_full_crawl_directory_skips(string path, bool excluded)
+    {
+        var names = new[] { "node_modules", ".git", ".svn", "Windows" };
+        IReadOnlyList<string> prefixes = Array.Empty<string>();
+        Assert.Equal(excluded, ExcludePaths.IsExcludedByCrawlRules(path, names, prefixes));
+    }
+
+    [Fact]
+    public void Live_child_of_a_crawl_skipped_directory_is_excluded()
+    {
+        var names = new[] { "node_modules", ".git", ".svn" };
+        IReadOnlyList<string> prefixes = Array.Empty<string>();
+        const string skippedDir = @"C:\repo\node_modules";
+        Assert.True(ExcludePaths.IsExcludedByCrawlRules(skippedDir, names, prefixes));
+        Assert.True(ExcludePaths.IsExcludedByCrawlRules(skippedDir + @"\pkg\index.js", names, prefixes));
+        Assert.False(ExcludePaths.IsExcludedByCrawlRules(@"C:\repo\src\Program.cs", names, prefixes));
+    }
+
+    [Fact]
+    public void Exclude_prefix_parity_uses_the_same_predicate()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "if-ex-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "a"));
+        try
+        {
+            var prefixes = new[] { ExcludePaths.NormalizePrefix(root) };
+            var inside = Path.Combine(root, "a", "b.txt");
+            var outside = Path.Combine(Path.GetTempPath(), "if-ex-out-" + Guid.NewGuid().ToString("N"), "b.txt");
+            Assert.Equal(
+                ExcludePaths.IsUnderAny(inside, prefixes),
+                ExcludePaths.IsExcludedByCrawlRules(inside, null, prefixes));
+            Assert.True(ExcludePaths.IsExcludedByCrawlRules(inside, null, prefixes));
+            Assert.False(ExcludePaths.IsExcludedByCrawlRules(outside, null, prefixes));
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
     }
 }

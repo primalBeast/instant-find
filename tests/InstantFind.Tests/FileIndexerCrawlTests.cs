@@ -45,7 +45,7 @@ public class FileIndexerCrawlTests
     }
 
     [Fact]
-    public void Reparse_gate_skips_junctions_and_enters_onedrive_directories()
+    public void Reparse_gate_skips_junctions_and_unreadable_onedrive_reparse_dirs()
     {
         var pending = new ConcurrentQueue<string>();
         var batch = new List<FileEntry>();
@@ -59,10 +59,18 @@ public class FileIndexerCrawlTests
             FileAttributes.Directory | FileAttributes.ReparsePoint,
             0,
             DateTimeOffset.UtcNow);
-        var cloudDir = new CrawlListedEntry(
+        // Name + recall flag are not enough. The tag cannot be read for this fake path,
+        // so the directory is skipped (junctions and symlinks included).
+        var oneDrive = new CrawlListedEntry(
             "Reports",
             @"C:\Users\x\OneDrive - Diebold Nixdorf\Reports",
             FileAttributes.Directory | FileAttributes.ReparsePoint | (FileAttributes)0x00400000,
+            0,
+            DateTimeOffset.UtcNow);
+        var plain = new CrawlListedEntry(
+            "Docs",
+            @"C:\Users\x\Documents\Docs",
+            FileAttributes.Directory,
             0,
             DateTimeOffset.UtcNow);
 
@@ -70,13 +78,16 @@ public class FileIndexerCrawlTests
             CrawlConsumeResult.SkippedIntentional,
             CrawlListing.TryConsume(junction, true, exclude, prefixes, pending, batch, skips));
         Assert.Equal(
+            CrawlConsumeResult.SkippedIntentional,
+            CrawlListing.TryConsume(oneDrive, true, exclude, prefixes, pending, batch, skips));
+        Assert.Equal(
             CrawlConsumeResult.Indexed,
-            CrawlListing.TryConsume(cloudDir, true, exclude, prefixes, pending, batch, skips));
+            CrawlListing.TryConsume(plain, true, exclude, prefixes, pending, batch, skips));
 
         Assert.DoesNotContain(pending, p => p.Contains("linked", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(batch, e => e.Name == "linked");
-        Assert.Contains(@"C:\Users\x\OneDrive - Diebold Nixdorf\Reports", pending);
-        Assert.Contains(batch, e => e.Name == "Reports" && e.IsDirectory);
+        Assert.DoesNotContain(pending, p => p.Contains("OneDrive", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(@"C:\Users\x\Documents\Docs", pending);
+        Assert.Contains(batch, e => e.Name == "Docs" && e.IsDirectory);
         Assert.Equal(0, skips.Total);
     }
 

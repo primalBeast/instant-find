@@ -112,6 +112,81 @@ public static class ExcludePaths
         return set.OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
+    /// <summary>
+    /// Shared crawl / live-update exclude decision.
+    /// True when <paramref name="path"/> is under an exclude prefix, or any
+    /// directory segment equals an excluded directory name
+    /// (<c>node_modules</c>, <c>.git</c>, <c>.svn</c>, …).
+    /// Names in <see cref="PathPrefixControlledNames"/> are ignored here — those
+    /// folders are gated only by path prefixes, matching the full crawl.
+    /// </summary>
+    public static bool IsExcludedByCrawlRules(
+        string? path,
+        IEnumerable<string>? excludedDirectoryNames,
+        IReadOnlyList<string>? excludePrefixes)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+
+        if (excludePrefixes is { Count: > 0 } && IsUnderAny(path, excludePrefixes))
+            return true;
+
+        if (excludedDirectoryNames is null)
+            return false;
+
+        var span = path.AsSpan().Trim();
+        int end = span.Length;
+        while (end > 0 && (span[end - 1] == '\\' || span[end - 1] == '/'))
+            end--;
+        var trimmed = span.Slice(0, end);
+        int start = 0;
+        for (int i = 0; i <= trimmed.Length; i++)
+        {
+            bool sep = i == trimmed.Length || trimmed[i] == '\\' || trimmed[i] == '/';
+            if (!sep)
+                continue;
+
+            var seg = trimmed.Slice(start, i - start);
+            start = i + 1;
+            if (seg.Length == 0)
+                continue;
+            // Drive letters are not directory names.
+            if (seg.Length == 2 && seg[1] == ':')
+                continue;
+            if (SegmentIsExcludedDirectory(seg, excludedDirectoryNames))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool SegmentIsExcludedDirectory(ReadOnlySpan<char> segment, IEnumerable<string> names)
+    {
+        foreach (var name in names)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                continue;
+            var n = name.AsSpan().Trim();
+            if (IsPathPrefixControlledName(n))
+                continue;
+            if (segment.Equals(n, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsPathPrefixControlledName(ReadOnlySpan<char> name)
+    {
+        foreach (var blocked in PathPrefixControlledNames)
+        {
+            if (name.Equals(blocked, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
     public static bool IsUnderAny(string fullPath, IReadOnlyList<string> prefixes)
     {
         if (string.IsNullOrWhiteSpace(fullPath) || prefixes.Count == 0)

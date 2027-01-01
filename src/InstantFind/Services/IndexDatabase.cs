@@ -14,6 +14,12 @@ public sealed class IndexDatabase : IDisposable
     /// <summary>Route of the most recent Search: fts | like | exact.</summary>
     public string LastSearchRoute { get; private set; } = "fts";
 
+    /// <summary>Candidate page size when LIMIT is applied after in-memory filters.</summary>
+    internal int SearchCandidateBatchSize { get; set; } = 256;
+
+    /// <summary>Test seam invoked before each candidate batch. Null in production.</summary>
+    internal Action? BeforeSearchCandidateBatch { get; set; }
+
     public const string RebuildFileName = "index-rebuild.db";
 
     private readonly string _connectionString;
@@ -488,7 +494,16 @@ public sealed class IndexDatabase : IDisposable
     }
 
     public IReadOnlyList<FileEntry> Search(ParsedQuery query, int maxResults, bool includeDirectories, SearchOptions? options = null)
+        => Search(query, maxResults, includeDirectories, options, CancellationToken.None);
+
+    public IReadOnlyList<FileEntry> Search(
+        ParsedQuery query,
+        int maxResults,
+        bool includeDirectories,
+        SearchOptions? options,
+        CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         options ??= new SearchOptions { MatchMode = query.Mode };
 
         // No enabled drives → nothing visible
@@ -502,22 +517,23 @@ public sealed class IndexDatabase : IDisposable
         if (leaveFts)
         {
             LastSearchRoute = query.ExactNameTerms.Count > 0 ? "exact" : "like";
-            return SearchWithLike(query, maxResults, includeDirectories, options);
+            return SearchWithLike(query, maxResults, includeDirectories, options, cancellationToken);
         }
 
         var results = new List<FileEntry>();
         var fts = QueryParser.BuildFtsMatch(query);
-        // Terms with FTS unicode61 separators (_, -, etc.) → LIKE so literals are required.
+        // Terms with FTS separators (_, -, etc.) or shorter than 3 chars → LIKE.
         if (fts is null && query.Terms.Count > 0)
         {
             LastSearchRoute = "like";
-            return SearchWithLike(query, maxResults, includeDirectories, options);
+            return SearchWithLike(query, maxResults, includeDirectories, options, cancellationToken);
         }
 
         LastSearchRoute = "fts";
 
         using var cmd = Conn().CreateCommand();
         cmd.CommandTimeout = 60; // always finish; never hang the UI spinner forever
+        using var cancelReg = RegisterSearchCancellation(cmd, cancellationToken);
         var sql = new System.Text.StringBuilder();
         sql.Append("""
             SELECT f.id, f.name, f.path, f.directory, f.extension, f.size, f.modified_utc, f.is_directory, f.attributes
@@ -527,8 +543,9 @@ public sealed class IndexDatabase : IDisposable
         var where = new List<string>();
         if (!string.IsNullOrEmpty(fts))
         {
-            sql.Append(" JOIN files_fts ON files_fts.rowid = f.id ");
-            where.Add("files_fts MATCH $fts");
+            // Trigram index: plain terms match anywhere in the name, not only as a token prefix.
+            sql.Append(" JOIN files_fts_trigram ON files_fts_trigram.rowid = f.id ");
+            where.Add("files_fts_trigram MATCH $fts");
             cmd.Parameters.AddWithValue("$fts", fts);
         }
 
@@ -565,22 +582,34 @@ public sealed class IndexDatabase : IDisposable
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             using var reader = cmd.ExecuteReader();
-            // Plain FTS: skip redundant per-row Matches when filters are fully in SQL.
+            // Plain trigram FTS: skip redundant per-row Matches when filters are fully in SQL.
             // Size/date/ext/path are in SQL; NOT terms leave FTS above.
+            int rows = 0;
             while (reader.Read())
             {
+                if ((rows++ & 31) == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
                 var entry = ReadEntry(reader);
                 results.Add(entry);
                 if (results.Count >= maxResults)
                     break;
             }
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (SqliteException ex) when (IsSearchInterrupt(ex, cancellationToken))
+        {
+            throw new OperationCanceledException("Search cancelled.", ex, cancellationToken);
+        }
         catch (SqliteException)
         {
-            // Bad FTS syntax — fall back to LIKE search
+            // Bad FTS syntax or missing trigram index — fall back to LIKE search
             LastSearchRoute = "like";
-            return SearchWithLike(query, maxResults, includeDirectories, options);
+            return SearchWithLike(query, maxResults, includeDirectories, options, cancellationToken);
         }
 
         return results;
@@ -594,7 +623,8 @@ public sealed class IndexDatabase : IDisposable
         ParsedQuery query,
         int maxResults,
         bool includeDirectories,
-        SearchOptions options)
+        SearchOptions options,
+        CancellationToken cancellationToken)
     {
         var results = new List<FileEntry>();
         using var cmd = Conn().CreateCommand();
@@ -733,44 +763,116 @@ public sealed class IndexDatabase : IDisposable
 
         sql.Append(" WHERE ").Append(string.Join(" AND ", where));
 
-        // Always stop at maxResults in the read loop.
-        // With a regex literal prefilter: LIMIT in SQL (cushion for in-memory rejects).
-        // Without a literal: no SQL LIMIT (may scan), but still break at maxResults —
-        // never an unbounded "collect everything" intent when a literal exists.
-        if (!(regexMode && !regexPathOnly && regexLiteral is null))
+        // NOT, whole-word, and regex are applied in memory. A SQL LIMIT before
+        // that filter drops later rows that would have survived. Page candidates
+        // until maxResults filtered hits are collected (or the table is exhausted).
+        bool deferSqlLimit = query.HasNotTerms || options.WholeWord || regexMode;
+
+        using var cancelReg = RegisterSearchCancellation(cmd, cancellationToken);
+        try
         {
-            int sqlLimit = regexMode && !regexPathOnly ? maxResults * 4 : maxResults;
-            if (sqlLimit < maxResults) sqlLimit = maxResults;
-            sql.Append(" LIMIT $limit;");
-            cmd.Parameters.AddWithValue("$limit", sqlLimit);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!deferSqlLimit)
+            {
+                sql.Append(" LIMIT $limit;");
+                cmd.Parameters.AddWithValue("$limit", maxResults);
+                cmd.CommandText = sql.ToString();
+                long ignored = 0;
+                ReadMatching(cmd, query, options, results, maxResults, cancellationToken, ref ignored);
+            }
+            else
+            {
+                var baseSql = sql.ToString();
+                int batch = SearchCandidateBatchSize <= 0 ? 256 : SearchCandidateBatchSize;
+                cmd.Parameters.AddWithValue("$after", 0L);
+                cmd.Parameters.AddWithValue("$batch", batch);
+                long lastId = 0;
+                while (results.Count < maxResults)
+                {
+                    BeforeSearchCandidateBatch?.Invoke();
+                    cancellationToken.ThrowIfCancellationRequested();
+                    cmd.Parameters["$after"].Value = lastId;
+                    cmd.Parameters["$batch"].Value = batch;
+                    cmd.CommandText = baseSql + " AND id > $after ORDER BY id LIMIT $batch";
+                    long batchLast = lastId;
+                    int rows = ReadMatching(cmd, query, options, results, maxResults, cancellationToken, ref batchLast);
+                    if (rows == 0 || batchLast <= lastId)
+                        break;
+                    lastId = batchLast;
+                    if (rows < batch || results.Count >= maxResults)
+                        break;
+                }
+            }
         }
-        else
+        catch (OperationCanceledException)
         {
-            sql.Append(';');
+            throw;
+        }
+        catch (SqliteException ex) when (IsSearchInterrupt(ex, cancellationToken))
+        {
+            throw new OperationCanceledException("Search cancelled.", ex, cancellationToken);
         }
 
-        cmd.CommandText = sql.ToString();
+        return results;
+    }
 
+    /// <summary>
+    /// Read the current command. Returns the number of candidate rows seen.
+    /// <paramref name="lastSeenId"/> advances to the highest id read, including rows
+    /// rejected by the in-memory filter, so keyset paging does not stall.
+    /// </summary>
+    private static int ReadMatching(
+        SqliteCommand cmd,
+        ParsedQuery query,
+        SearchOptions options,
+        List<FileEntry> results,
+        int maxResults,
+        CancellationToken cancellationToken,
+        ref long lastSeenId)
+    {
+        int rows = 0;
+        bool refine = query.Terms.Count > 0 || query.NotTerms.Count > 0 || query.Extensions.Count > 0
+                      || query.UseRegex || !string.IsNullOrEmpty(query.PathScope)
+                      || query.HasSizeFilter || query.HasDateFilter;
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
+            rows++;
+            if ((rows & 31) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
             var entry = ReadEntry(reader);
-            // Refine with in-memory matcher (wildcards / case / whole-word / regex / path scope)
-            if (query.Terms.Count > 0 || query.NotTerms.Count > 0 || query.Extensions.Count > 0
-                || query.UseRegex || !string.IsNullOrEmpty(query.PathScope)
-                || query.HasSizeFilter || query.HasDateFilter)
-            {
-                if (!QueryParser.Matches(query, entry.Name, entry.Path, entry.Extension,
-                        options.MatchCase, options.WholeWord, entry.Size, entry.ModifiedUtc, entry.IsDirectory))
-                    continue;
-            }
-
+            if (entry.Id > lastSeenId)
+                lastSeenId = entry.Id;
+            if (refine && !QueryParser.Matches(query, entry.Name, entry.Path, entry.Extension,
+                    options.MatchCase, options.WholeWord, entry.Size, entry.ModifiedUtc, entry.IsDirectory))
+                continue;
             results.Add(entry);
             if (results.Count >= maxResults)
                 break;
         }
+        return rows;
+    }
 
-        return results;
+    private static CancellationTokenRegistration RegisterSearchCancellation(SqliteCommand cmd, CancellationToken cancellationToken)
+    {
+        if (!cancellationToken.CanBeCanceled)
+            return default;
+        // SqliteCommand.Cancel interrupts the connection when the provider supports it
+        // (Microsoft.Data.Sqlite 8 documents Cancel as a no-op; the token is still
+        // checked between candidate batches and inside each page).
+        return cancellationToken.Register(static state =>
+        {
+            try { ((SqliteCommand)state!).Cancel(); }
+            catch { /* command may already have completed */ }
+        }, cmd);
+    }
+
+    private static bool IsSearchInterrupt(SqliteException ex, CancellationToken cancellationToken)
+    {
+        if (!cancellationToken.IsCancellationRequested)
+            return false;
+        // SQLITE_INTERRUPT = 9, SQLITE_ABORT = 4
+        return ex.SqliteErrorCode is 9 or 4;
     }
 
 
@@ -903,6 +1005,92 @@ public sealed class IndexDatabase : IDisposable
         {
             // Best-effort migration
         }
+
+        try
+        {
+            EnsureTrigramIndex();
+        }
+        catch
+        {
+            // A half-built trigram index would return no substring hits and would not
+            // throw, so LIKE would never take over. Drop it and let search fall back.
+            try
+            {
+                using var drop = Conn().CreateCommand();
+                drop.CommandText = """
+                    DROP TRIGGER IF EXISTS files_tri_ai;
+                    DROP TRIGGER IF EXISTS files_tri_ad;
+                    DROP TRIGGER IF EXISTS files_tri_au;
+                    DROP TABLE IF EXISTS files_fts_trigram;
+                    """;
+                drop.ExecuteNonQuery();
+            }
+            catch
+            {
+                // Best-effort. Search still catches a missing trigram table.
+            }
+        }
+    }
+
+    /// <summary>
+    /// FTS5 trigram index for plain substring terms (<c>report</c> matches <c>AnnualReport</c>).
+    /// Created and backfilled on open without deleting <c>files</c> rows. Terms shorter
+    /// than 3 characters stay on the LIKE path.
+    /// </summary>
+    private void EnsureTrigramIndex()
+    {
+        using (var cmd = Conn().CreateCommand())
+        {
+            cmd.CommandText = """
+                CREATE VIRTUAL TABLE IF NOT EXISTS files_fts_trigram USING fts5(
+                    name,
+                    path,
+                    content='files',
+                    content_rowid='id',
+                    tokenize='trigram case_sensitive 0'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS files_tri_ai AFTER INSERT ON files BEGIN
+                    INSERT INTO files_fts_trigram(rowid, name, path) VALUES (new.id, new.name, new.path);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS files_tri_ad AFTER DELETE ON files BEGIN
+                    INSERT INTO files_fts_trigram(files_fts_trigram, rowid, name, path)
+                    VALUES ('delete', old.id, old.name, old.path);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS files_tri_au AFTER UPDATE ON files BEGIN
+                    INSERT INTO files_fts_trigram(files_fts_trigram, rowid, name, path)
+                    VALUES ('delete', old.id, old.name, old.path);
+                    INSERT INTO files_fts_trigram(rowid, name, path) VALUES (new.id, new.name, new.path);
+                END;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        long hasFiles = ScalarLong("SELECT EXISTS(SELECT 1 FROM files LIMIT 1);");
+        if (hasFiles == 0)
+            return;
+
+        // External-content FTS5 SELECT reads `files`, not the index, so
+        // EXISTS(files_fts_trigram) is true whenever files has rows — even when
+        // the trigram index was never built. The docsize shadow table stays
+        // empty until a row is indexed (trigger or rebuild).
+        long indexed = ScalarLong("SELECT EXISTS(SELECT 1 FROM files_fts_trigram_docsize LIMIT 1);");
+        if (indexed != 0)
+            return;
+
+        using var rebuild = Conn().CreateCommand();
+        rebuild.CommandText = "INSERT INTO files_fts_trigram(files_fts_trigram) VALUES('rebuild');";
+        rebuild.ExecuteNonQuery();
+    }
+
+    private long ScalarLong(string sql)
+    {
+        using var cmd = Conn().CreateCommand();
+        cmd.CommandText = sql;
+        var value = cmd.ExecuteScalar();
+        return value is long l ? l : Convert.ToInt64(value ?? 0L);
     }
 
     private static void AppendSizeDateFilters(

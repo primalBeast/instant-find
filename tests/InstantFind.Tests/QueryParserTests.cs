@@ -321,6 +321,32 @@ public class QueryParserTests
     }
 
     [Fact]
+    public void BuildFtsMatch_plain_term_is_trigram_substring_not_prefix()
+    {
+        var fts = QueryParser.BuildFtsMatch(QueryParser.Parse("report"));
+        Assert.Equal("\"report\"", fts);
+        Assert.DoesNotContain("*", fts);
+    }
+
+    [Theory]
+    [InlineData("re")]
+    [InlineData("a")]
+    [InlineData("report x")]
+    public void BuildFtsMatch_short_terms_leave_fts_for_like(string query)
+    {
+        Assert.Null(QueryParser.BuildFtsMatch(QueryParser.Parse(query)));
+    }
+
+    [Theory]
+    [InlineData("foo|bar")]
+    [InlineData("xx|longerliteral")]
+    [InlineData("a|b")]
+    public void TryExtractLongestLiteral_disabled_for_alternation(string pattern)
+    {
+        Assert.Null(QueryParser.TryExtractLongestLiteral(pattern));
+    }
+
+    [Fact]
     public void Underscore_term_does_not_match_digits_alone()
     {
         // Bug: FTS "72_"* tokenized as "72" matched "6728". LIKE + Matches require literal '_'.
