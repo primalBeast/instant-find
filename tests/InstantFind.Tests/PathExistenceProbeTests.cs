@@ -83,6 +83,8 @@ public class PathExistenceProbeTests
         Assert.True(IndexSwapGuard.IsMassDelete(probed: 100, missing: 26));
         Assert.False(IndexSwapGuard.IsMassDelete(probed: 100, missing: 25));
         Assert.False(IndexSwapGuard.IsMassDelete(probed: 0, missing: 0));
+        Assert.False(IndexSwapGuard.IsMassDelete(probed: 19, missing: 19));
+        Assert.True(IndexSwapGuard.IsMassDelete(probed: 20, missing: 6));
 
         var dir = Path.Combine(Path.GetTempPath(), "if-mass-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -92,18 +94,18 @@ public class PathExistenceProbeTests
             using var db = new IndexDatabase(dbPath);
             db.Open();
             var entries = new List<FileEntry>();
-            for (int i = 0; i < 8; i++)
+            for (int i = 0; i < 24; i++)
             {
                 var p = Path.Combine(dir, $"gone-{i}.txt");
                 entries.Add(Entry(p));
             }
             db.UpsertBatch(entries);
-            Assert.Equal(8, db.Count());
+            Assert.Equal(24, db.Count());
 
-            // None of the files exist; parent is reachable → all Missing → >25% → abort, keep rows.
+            // None of the files exist; parent is reachable → all Missing → >25% of >=20 rows → abort, keep rows.
             var deleted = db.PruneMissing(dir);
             Assert.Equal(0, deleted);
-            Assert.Equal(8, db.Count());
+            Assert.Equal(24, db.Count());
         }
         finally
         {

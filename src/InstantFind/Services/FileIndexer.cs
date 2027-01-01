@@ -24,6 +24,10 @@ public sealed class FileIndexer
     private CrawlSkipLog _skips = new();
     private int _rebuildWriteFailed;
     private int _rebuildRootUnreachable;
+    private int _subtreeCrawlCount;
+
+    /// <summary>How many times <see cref="IndexDirectorySubtree"/> started a crawl.</summary>
+    internal int SubtreeCrawlCount => Volatile.Read(ref _subtreeCrawlCount);
 
     public FileIndexer(IndexDatabase db, AppSettings settings, PathExistenceProbe? probe = null)
     {
@@ -813,6 +817,8 @@ public sealed class FileIndexer
             return;
         if (_probe.Probe(prefix) != PathProbeResult.Exists && !Directory.Exists(prefix))
             return;
+
+        Interlocked.Increment(ref _subtreeCrawlCount);
 
         var exclude = new HashSet<string>(
             _settings.ExcludedDirectoryNames ?? new List<string>(),

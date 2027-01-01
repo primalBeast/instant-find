@@ -190,6 +190,122 @@ public class IndexSleepWakeTests
     }
 
     [Fact]
+    public async Task Concurrent_searches_and_count_during_upsert_do_not_throw()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "if-concurrent-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var dbPath = Path.Combine(dir, "index.db");
+        try
+        {
+            using var db = new IndexDatabase(dbPath);
+            db.Open();
+            var seed = Path.Combine(dir, "seed-report.txt");
+            File.WriteAllText(seed, "seed");
+            db.UpsertBatch(new[] { Entry(seed) });
+
+            var root = Path.GetPathRoot(dir) ?? dir;
+            var options = new SearchOptions
+            {
+                EnabledDrivePrefixes = new[] { root },
+                MatchMode = MatchMode.And
+            };
+            var query = QueryParser.Parse("report", MatchMode.And, useRegex: false);
+            var errors = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+
+            var writer = Task.Run(() =>
+            {
+                for (int i = 0; i < 40; i++)
+                {
+                    var path = Path.Combine(dir, $"report-{i}.txt");
+                    File.WriteAllText(path, "x");
+                    db.UpsertBatch(new[] { Entry(path) });
+                }
+            });
+
+            Parallel.For(0, 24, _ =>
+            {
+                try
+                {
+                    for (int i = 0; i < 20; i++)
+                    {
+                        if (db.Count() < 0)
+                            throw new InvalidOperationException("count");
+                        if (db.Search(query, 50, includeDirectories: true, options).Count < 0)
+                            throw new InvalidOperationException("search");
+                        if (db.PruneMissingPaths(new[] { seed }).Count < 0)
+                            throw new InvalidOperationException("prune");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(ex);
+                }
+            });
+
+            await writer;
+            Assert.Empty(errors);
+            Assert.True(db.Count() >= 1);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Two_hundred_deletes_in_one_folder_trigger_zero_crawls()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "if-del200-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var dbPath = Path.Combine(Path.GetTempPath(), "if-del200-db-" + Guid.NewGuid().ToString("N") + ".db");
+        var paths = new List<string>();
+        try
+        {
+            using var db = new IndexDatabase(dbPath);
+            db.Open();
+            for (int i = 0; i < 200; i++)
+            {
+                var path = Path.Combine(dir, $"f{i:D3}.txt");
+                File.WriteAllText(path, "x");
+                paths.Add(path);
+                db.UpsertBatch(new[] { Entry(path) });
+            }
+            Assert.Equal(200, db.Count());
+
+            var settings = new AppSettings
+            {
+                IndexedRoots = new List<string> { dir },
+                IncludeDirectories = true,
+                ExcludedDirectoryNames = new List<string>()
+            };
+            var indexer = new FileIndexer(db, settings);
+            var watcher = new FileWatcherService(db, indexer, settings);
+            watcher.DeleteRecheckDelayMs = 0;
+            try
+            {
+                foreach (var path in paths)
+                {
+                    File.Delete(path);
+                    watcher.EnqueueDeleteForTest(path);
+                }
+
+                watcher.FlushNow();
+                Assert.Equal(0, indexer.SubtreeCrawlCount);
+                Assert.Equal(0, db.Count());
+            }
+            finally
+            {
+                watcher.Dispose();
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+            try { File.Delete(dbPath); } catch { }
+        }
+    }
+
+    [Fact]
     public void Open_existing_path_does_not_replace_with_empty_db_on_failure()
     {
         var dir = Path.Combine(Path.GetTempPath(), "if-noempty-" + Guid.NewGuid().ToString("N"));

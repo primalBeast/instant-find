@@ -8,6 +8,7 @@ public static class IndexSwapGuard
     public const int SharpDropMinOldCount = 1000;
     public const double SharpDropRatio = 0.50;
     public const double MassDeleteRatio = 0.25;
+    public const int MassDeleteMinRows = 20;
 
     public static bool ShouldRefuseSwap(
         long oldCount,
@@ -40,7 +41,7 @@ public static class IndexSwapGuard
     /// <summary>True when too many probed rows look Missing to trust a prune.</summary>
     public static bool IsMassDelete(int probed, int missing)
     {
-        if (probed <= 0 || missing <= 0)
+        if (probed < MassDeleteMinRows || missing <= 0)
             return false;
         return missing > probed * MassDeleteRatio;
     }

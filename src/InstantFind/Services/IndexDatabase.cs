@@ -7,7 +7,7 @@ namespace InstantFind.Services;
 
 /// <summary>
 /// SQLite + FTS5 index. User-mode only; database lives in %AppData%\InstantFind.
-/// Writer connection holds <see cref="_writeLock"/>; Search / Count use a ReadOnly WAL connection.
+/// Writer connection holds <see cref="_writeLock"/>; each read opens its own ReadOnly WAL connection.
 /// </summary>
 public sealed class IndexDatabase : IDisposable
 {
@@ -21,11 +21,11 @@ public sealed class IndexDatabase : IDisposable
     private readonly string _writeConnectionString;
     private readonly string _readConnectionString;
     private readonly object _writeLock = new();
-    private readonly object _readLock = new();
+    private readonly object _readerGate = new();
     private readonly ManualResetEventSlim _readsAllowed = new(true);
     private readonly PathExistenceProbe _probe;
+    private readonly List<SqliteConnection> _openReaders = new();
     private SqliteConnection? _connection;
-    private SqliteConnection? _readConnection;
     private int _activeReaders;
     private int _readsBlocked;
 
@@ -83,12 +83,9 @@ public sealed class IndexDatabase : IDisposable
     public void Open()
     {
         if (_connection is not null && ProbeWriterHealthy())
-        {
-            EnsureReaderOpen();
             return;
-        }
 
-        if (_connection is not null || _readConnection is not null)
+        if (_connection is not null || Volatile.Read(ref _activeReaders) > 0)
             Close();
 
         var existed = File.Exists(DatabasePath);
@@ -169,7 +166,6 @@ public sealed class IndexDatabase : IDisposable
         cmd.ExecuteNonQuery();
 
         EnsureSchemaMigrations();
-        EnsureReaderOpen();
         UnblockReads();
     }
 
@@ -189,10 +185,7 @@ public sealed class IndexDatabase : IDisposable
         try
         {
             if (_connection is not null && ProbeWriterHealthy())
-            {
-                EnsureReaderOpen();
                 return true;
-            }
         }
         catch
         {
@@ -219,11 +212,10 @@ public sealed class IndexDatabase : IDisposable
     public void Close()
     {
         BlockReadsAndDrain();
+        DisposeOpenReaders();
 
         lock (_writeLock)
         {
-            CloseReader_NoLock();
-
             if (_connection is not null)
             {
                 try
@@ -453,26 +445,26 @@ public sealed class IndexDatabase : IDisposable
     /// <summary>
     /// Batched prune: remove indexed paths under <paramref name="prefix"/> that probe as Missing.
     /// Unknown / not-ready rows are kept. A null/empty prefix never walks the whole index.
-    /// Aborts when more than 25% of probed rows look Missing.
+    /// Probes every row under the root first, then applies the mass-delete guard
+    /// before any delete. The 25% guard runs only when at least 20 rows were checked.
     /// </summary>
     public int PruneMissing(string? prefix = null, int batchSize = 500, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(prefix))
         {
-            ErrorLog.AppendNote("PruneMissing", "Skipped prune: root prefix was null or empty (whole-index prune is disabled).");
+            ErrorLog.AppendNote("PruneMissing", "Skipped prune: root prefix was null or empty (whole-index prune is disabled). deleted=0 skipped=0 aborted=0.");
             return 0;
         }
 
         if (!_probe.IsRootReady(prefix) && _probe.Probe(prefix) != PathProbeResult.Exists)
         {
-            ErrorLog.AppendNote("PruneMissing", "Skipped prune: root is not ready.", prefix);
+            ErrorLog.AppendNote("PruneMissing", "Skipped prune: root is not ready. deleted=0 skipped=0 aborted=0.", prefix);
             return 0;
         }
 
-        var deleted = 0;
         var probed = 0;
         var unknown = 0;
-        var missingTotal = 0;
+        var missingIds = new List<long>();
         var normalized = IndexPathHelpers.NormalizePrefix(prefix);
 
         long lastId = 0;
@@ -505,7 +497,6 @@ public sealed class IndexDatabase : IDisposable
             if (batch.Count == 0)
                 break;
 
-            var missingIds = new List<long>();
             foreach (var (id, path) in batch)
             {
                 lastId = id;
@@ -516,40 +507,51 @@ public sealed class IndexDatabase : IDisposable
                 else if (result == PathProbeResult.Unknown)
                     unknown++;
             }
+        }
 
-            missingTotal += missingIds.Count;
-            if (IndexSwapGuard.IsMassDelete(probed, missingTotal))
-            {
-                ErrorLog.AppendNote(
-                    "PruneMissing",
-                    $"Aborted prune: {missingTotal} of {probed} probed rows looked Missing (>25%). deleted=0 skippedUnknown={unknown}.",
-                    prefix);
-                return 0;
-            }
+        if (ct.IsCancellationRequested)
+        {
+            ErrorLog.AppendNote(
+                "PruneMissing",
+                $"Prune cancelled before delete. deleted=0 probed={probed} skippedUnknown={unknown} missing={missingIds.Count} aborted=1.",
+                prefix);
+            return 0;
+        }
 
-            if (missingIds.Count > 0)
+        if (IndexSwapGuard.IsMassDelete(probed, missingIds.Count))
+        {
+            ErrorLog.AppendNote(
+                "PruneMissing",
+                $"Aborted prune: {missingIds.Count} of {probed} probed rows looked Missing (>25%, min 20 rows). deleted=0 skippedUnknown={unknown} aborted=1.",
+                prefix);
+            return 0;
+        }
+
+        var deleted = 0;
+        for (int offset = 0; offset < missingIds.Count; offset += batchSize)
+        {
+            ct.ThrowIfCancellationRequested();
+            var slice = missingIds.Skip(offset).Take(batchSize).ToList();
+            lock (_writeLock)
             {
-                lock (_writeLock)
+                using var tx = Conn().BeginTransaction();
+                using var cmd = Conn().CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "DELETE FROM files WHERE id = $id;";
+                var pId = cmd.Parameters.Add("$id", SqliteType.Integer);
+                foreach (var id in slice)
                 {
-                    using var tx = Conn().BeginTransaction();
-                    using var cmd = Conn().CreateCommand();
-                    cmd.Transaction = tx;
-                    cmd.CommandText = "DELETE FROM files WHERE id = $id;";
-                    var pId = cmd.Parameters.Add("$id", SqliteType.Integer);
-                    foreach (var id in missingIds)
-                    {
-                        pId.Value = id;
-                        cmd.ExecuteNonQuery();
-                    }
-                    tx.Commit();
+                    pId.Value = id;
+                    cmd.ExecuteNonQuery();
                 }
-                deleted += missingIds.Count;
+                tx.Commit();
             }
+            deleted += slice.Count;
         }
 
         ErrorLog.AppendNote(
             "PruneMissing",
-            $"Prune finished. deleted={deleted} probed={probed} skippedUnknown={unknown}.",
+            $"Prune finished. deleted={deleted} probed={probed} skippedUnknown={unknown} missing={missingIds.Count} aborted=0.",
             prefix);
         return deleted;
     }
@@ -561,6 +563,7 @@ public sealed class IndexDatabase : IDisposable
     /// </summary>
     public IReadOnlyList<string> PruneMissingPaths(IEnumerable<string> paths)
     {
+        using var lease = AcquireRead();
         var missing = new List<string>();
         foreach (var path in paths)
         {
@@ -575,6 +578,17 @@ public sealed class IndexDatabase : IDisposable
             }
         }
         return missing;
+    }
+
+    /// <summary>True when the indexed row for <paramref name="path"/> is a directory.</summary>
+    public bool IsIndexedDirectory(string path)
+    {
+        using var lease = AcquireRead();
+        using var cmd = lease.Connection.CreateCommand();
+        cmd.CommandText = "SELECT is_directory FROM files WHERE path = $path LIMIT 1;";
+        cmd.Parameters.AddWithValue("$path", path);
+        var value = cmd.ExecuteScalar();
+        return value is not null && value is not DBNull && Convert.ToInt64(value) != 0;
     }
 
     public IReadOnlyList<FileEntry> Search(ParsedQuery query, int maxResults, bool includeDirectories, SearchOptions? options = null)
@@ -1119,32 +1133,19 @@ public sealed class IndexDatabase : IDisposable
         }
     }
 
-    private void EnsureReaderOpen()
+    private void DisposeOpenReaders()
     {
-        lock (_readLock)
+        List<SqliteConnection> snapshot;
+        lock (_readerGate)
         {
-            if (_readConnection is not null)
-                return;
-            if (!File.Exists(DatabasePath))
-                return;
-            var conn = new SqliteConnection(_readConnectionString);
-            conn.Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "PRAGMA busy_timeout=5000; PRAGMA query_only=ON;";
-            cmd.ExecuteNonQuery();
-            _readConnection = conn;
+            snapshot = _openReaders.ToList();
+            _openReaders.Clear();
         }
-    }
 
-    private void CloseReader_NoLock()
-    {
-        lock (_readLock)
+        foreach (var conn in snapshot)
         {
-            if (_readConnection is null)
-                return;
-            try { _readConnection.Close(); } catch { }
-            try { _readConnection.Dispose(); } catch { }
-            _readConnection = null;
+            try { conn.Close(); } catch { }
+            try { conn.Dispose(); } catch { }
         }
     }
 
@@ -1152,8 +1153,9 @@ public sealed class IndexDatabase : IDisposable
     {
         Interlocked.Exchange(ref _readsBlocked, 1);
         _readsAllowed.Reset();
+        const int timeoutMs = 30_000;
         var waited = 0;
-        while (Volatile.Read(ref _activeReaders) > 0 && waited < 30_000)
+        while (Volatile.Read(ref _activeReaders) > 0 && waited < timeoutMs)
         {
             Thread.Sleep(20);
             waited += 20;
@@ -1162,7 +1164,7 @@ public sealed class IndexDatabase : IDisposable
         {
             ErrorLog.AppendNote(
                 "IndexDbClose",
-                $"Timed out waiting for {_activeReaders} active reader(s) before close.",
+                $"Timed out after {timeoutMs}ms waiting for {_activeReaders} active reader(s) before close.",
                 DatabasePath);
         }
     }
@@ -1184,14 +1186,21 @@ public sealed class IndexDatabase : IDisposable
             if (Volatile.Read(ref _readsBlocked) != 0)
                 throw new InvalidOperationException("Database not open.");
 
-            lock (_readLock)
+            if (_connection is null || !File.Exists(DatabasePath))
+                throw new InvalidOperationException("Database not open.");
+
+            var conn = new SqliteConnection(_readConnectionString);
+            conn.Open();
+            using (var cmd = conn.CreateCommand())
             {
-                if (_readConnection is null)
-                    EnsureReaderOpen();
-                if (_readConnection is null)
-                    throw new InvalidOperationException("Database not open.");
-                return new ReadLease(this, _readConnection);
+                cmd.CommandText = "PRAGMA busy_timeout=5000; PRAGMA query_only=ON;";
+                cmd.ExecuteNonQuery();
             }
+
+            lock (_readerGate)
+                _openReaders.Add(conn);
+
+            return new ReadLease(this, conn);
         }
         catch
         {
@@ -1200,7 +1209,14 @@ public sealed class IndexDatabase : IDisposable
         }
     }
 
-    private void ReleaseRead() => Interlocked.Decrement(ref _activeReaders);
+    private void ReleaseRead(SqliteConnection connection)
+    {
+        lock (_readerGate)
+            _openReaders.Remove(connection);
+        try { connection.Close(); } catch { }
+        try { connection.Dispose(); } catch { }
+        Interlocked.Decrement(ref _activeReaders);
+    }
 
     private T WithReadRetry<T>(Func<T> action)
     {
@@ -1233,6 +1249,6 @@ public sealed class IndexDatabase : IDisposable
             Connection = connection;
         }
 
-        public void Dispose() => _db.ReleaseRead();
+        public void Dispose() => _db.ReleaseRead(Connection);
     }
 }

@@ -173,6 +173,8 @@ public sealed class FileWatcherService : IDisposable
     /// <summary>Apply a flush immediately (tests).</summary>
     internal void FlushNow() => FlushTick(null);
 
+    internal void EnqueueDeleteForTest(string path) => _buffer.EnqueueDelete(path);
+
     /// <summary>Run prune with the safe probe (tests / recovery).</summary>
     internal int PruneRoot(string root) => _db.PruneMissing(root);
 
@@ -349,7 +351,7 @@ public sealed class FileWatcherService : IDisposable
 
     /// <summary>
     /// Delete only after the path probes Missing and the parent folder is reachable.
-    /// Directory deletes also drop descendants; the parent is recrawled to restore anything still present.
+    /// Directory rows also drop descendants. Parent rescans happen only in overflow/resume recovery.
     /// </summary>
     private bool TryApplyVerifiedDelete(string path)
     {
@@ -359,12 +361,10 @@ public sealed class FileWatcherService : IDisposable
         if (!_probe.IsParentReachable(path))
             return false;
 
+        var wasDirectory = _db.IsIndexedDirectory(path);
         _db.DeleteByPath(path);
-        _db.DeleteUnderDirectory(path);
-
-        var parent = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(parent) && _probe.Probe(parent) == PathProbeResult.Exists)
-            _indexer.IndexDirectorySubtree(parent);
+        if (wasDirectory)
+            _db.DeleteUnderDirectory(path);
 
         return true;
     }
